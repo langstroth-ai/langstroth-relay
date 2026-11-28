@@ -1,6 +1,11 @@
 # Changelog
 
-## Unreleased
+## v0.5.0
+
+The relay side of Ligus 0.5: short link codes, so a person's new device
+types a 6-character code instead of pasting the approval address. The
+addition is additive: `/v1` and `hrt1` request and response formats for the
+existing routes are unchanged, there is no new setting and no schema change.
 
 ### Added
 
@@ -20,6 +25,32 @@
   code posts it again. Additive: no existing route changes and no new
   setting. New metric `hive_relay_link_codes`. `langstroth-relay help
   mailboxes` and [docs/reference.md](docs/reference.md#short-link-codes-v1mailboxesmailboxcodes-v1link-codes).
+
+### Upgrading (operator notes)
+
+- **Short link codes follow the mailboxes.** They are on whenever
+  `LANGSTROTH_RELAY_MAILBOXES` is `on` or `token` (on by default) and
+  answer a plain `404` with it `off`, where Ligus 0.5 shows the approval
+  address to copy instead. Resolving a code needs no access token, also on
+  a gated relay, since the device typing it has none yet (with `token` it
+  needs one, as a put does); posting one is a member call and needs the
+  token as before.
+- Codes live in the relay process with the mailboxes: a restart forgets
+  them and the device showing a code posts it again. Keep one sync process
+  per relay URL (the chart already does).
+- Watch `hive_relay_link_codes` for the live codes (capped at 10 000 per
+  process).
+- Rollback: pin v0.4.0 again. Nothing new is persisted (codes are in
+  memory only), so v0.4.0 reads the same state; Ligus 0.5 then falls back
+  to the approval address.
+
+### Versions
+
+- Image `ghcr.io/langstroth-ai/langstroth-relay:0.5.0` and
+  `ghcr.io/langstroth-ai/langstroth-auth:0.5.0`; Helm charts
+  `langstroth-relay` 0.5.0 and `langstroth-auth` 0.1.4 (app version 0.5.0).
+  The Docker Compose files (relay, and the langstroth-auth Dex and Pocket ID
+  examples) pin the same images. Pairs with Ligus 0.5.0.
 
 ## v0.4.0
 
