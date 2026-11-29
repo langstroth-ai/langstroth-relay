@@ -36,7 +36,9 @@ curl localhost:8443/v1/health   # ok
   holds a workspace key and never sees plaintext, file contents or names, nor
   a forge (GitHub, GitLab, ...) token.
 - **What it does:** stores and forwards envelopes, key rotations, presence
-  and connection candidates; brokers short single-use pairing codes; stores
+  and connection candidates; brokers short single-use pairing codes; carries
+  sealed requests for code-match approval (approval mailboxes) and the
+  6-character codes a person's new device types to link itself; stores
   encrypted attachments (blobs); holds opaque client-signed contact records;
   and, when turned on, runs the phone tunnel between the Ligus iPhone app and
   a `ligus serve` host.
@@ -114,8 +116,8 @@ else `0.0.0.0:8443`), plus settings, storage, TLS, backups and upgrades.
 `langstroth-auth`), the non-interactive scripts in `deploy/agent/`, and the
 steps only a human can do.
 
-The relay is single-replica by design: pairing codes, live-push fan-out and
-rate limits live in the process.
+The relay is single-replica by design: pairing codes, approval mailboxes,
+short link codes, live-push fan-out and rate limits live in the process.
 
 ## Configuration
 
