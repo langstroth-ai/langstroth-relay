@@ -29,8 +29,9 @@ var shaPinRe = regexp.MustCompile(`^[\w.-]+/[\w./-]+@[0-9a-f]{40}$`)
 var localWorkflowRe = regexp.MustCompile(`^\./\.github/workflows/[\w.-]+\.ya?ml$`)
 
 // writeScopes lists the only write scopes a workflow may request:
-// release.yml pushes images and charts to ghcr.io.
-var writeScopes = map[string][]string{".github/workflows/release.yml": {"packages: write"}}
+// release.yml pushes images and charts to ghcr.io, and its github-release job
+// creates the tag's GitHub Release page.
+var writeScopes = map[string][]string{".github/workflows/release.yml": {"packages: write", "contents: write"}}
 
 func TestWorkflows_PinnedAndLeastPrivilege(t *testing.T) {
 	files, err := filepath.Glob(".github/workflows/*.yml")
@@ -47,7 +48,7 @@ func TestWorkflows_PinnedAndLeastPrivilege(t *testing.T) {
 		}
 		for _, m := range regexp.MustCompile(`(?m)^\s*([\w-]+:\s*write)`).FindAllStringSubmatch(src, -1) {
 			if !slices.Contains(writeScopes[filepath.ToSlash(f)], m[1]) {
-				t.Errorf("%s: grants %q; only release.yml may write, and only packages", f, m[1])
+				t.Errorf("%s: grants %q; only release.yml may write, and only packages and its release page", f, m[1])
 			}
 		}
 		// bash -e does not abort on a failing "! cmd" unless it is the last

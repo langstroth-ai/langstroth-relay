@@ -4,7 +4,9 @@
 #     the non-root distroless Dockerfiles under deploy/container/);
 #   - charts oci://ghcr.io/langstroth-ai/charts/langstroth-relay,
 #     .../langstroth-auth and the .../langstroth-postgres library, each at the
-#     version in its Chart.yaml.
+#     version in its Chart.yaml;
+#   - a GitHub Release page for the tag, with the tag's CHANGELOG.md section as
+#     its notes (created once, its notes refreshed on a rerun).
 # The tag must match the appVersion of both application charts, so a chart
 # never defaults to an image tag this release did not push.
 name: release
@@ -78,3 +80,39 @@ jobs:
           for f in "$out"/*.tgz; do
             helm push "$f" "oci://$REGISTRY/charts"
           done
+
+  github-release:
+    needs: publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # create the GitHub Release for the tag
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Create or update the GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          notes=$(mktemp)
+          # The tag's section of CHANGELOG.md: from "## <tag>" up to the next "## ".
+          awk -v h="## $TAG" '$0 == h {on=1; next} on && /^## / {exit} on {print}' CHANGELOG.md > "$notes"
+          if ! grep -q '[^[:space:]]' "$notes"; then
+            echo "CHANGELOG.md has no \"## $TAG\" section"; exit 1
+          fi
+          version="${TAG#v}"
+          {
+            echo
+            echo "Images: ghcr.io/langstroth-ai/langstroth-relay:$version and ghcr.io/langstroth-ai/langstroth-auth:$version."
+            echo "Charts: oci://ghcr.io/langstroth-ai/charts/langstroth-relay, langstroth-auth and langstroth-postgres."
+          } >> "$notes"
+          prerelease=()
+          case "$TAG" in *-*) prerelease=(--prerelease) ;; esac
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file "$notes"
+          else
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
+              --title "langstroth-relay $TAG" --notes-file "$notes" "${prerelease[@]}"
+          fi
