@@ -19,7 +19,7 @@
 The Langstroth relay on Kubernetes: content-blind, end-to-end encrypted sync, plus
 the phone tunnel. The relay never holds a workspace key, a device key or
 plaintext; its namespace holds only the database password, its token-issuer
-public key and (on the tunnel pod) the APNs key.
+public key and (on the tunnel pod) the APNs and FCM push keys.
 
 ## Topologies
 
@@ -345,6 +345,7 @@ maps to `external`.
 | `topology` | `auto` | `split`, `single`, `auto` |
 | `tunnel.mode` | `off` | `off`, `open`, `allowlist` (`tunnel.allowedHosts`). `open` admits any host; pair it with a token gate |
 | `tunnel.apns.*` | off | Built-in push sender on the tunnel pod; key file from `existingSecret`, a Secret of its own (the chart refuses `config.existingSecret` or `LANGSTROTH_RELAY_APNS_*` in `config.env`, which reach relay-sync too) |
+| `tunnel.fcm.*` | off | Built-in Android push sender (FCM) on the tunnel pod: `existingSecret` (a Secret of its own) holding the Firebase service-account JSON under `credentialsKey` (default `service-account.json`), `apps` (package names, required), `projectId` (default: the key's). The chart refuses `config.existingSecret` or `LANGSTROTH_RELAY_FCM_*` in `config.env`. Allow egress to `fcm.googleapis.com` and `oauth2.googleapis.com` on 443 |
 | `sync.replicas`, `sync.autoscaling`, `sync.pdb` | 1, off, off | Fixed in 2.0: anything else fails to render (see Scaling) |
 | `database.mode` | empty | `external`, `cnpg`, `bundled` or `none`; empty derives it from the deprecated keys, else `none` (see Database) |
 | `database.name` / `user` | `relay` | Database and role (`cnpg` and `bundled`) |
@@ -369,7 +370,7 @@ maps to `external`.
 | `metrics.token.existingSecret` / `key` | empty, `token` | `LANGSTROTH_RELAY_METRICS_TOKEN` as a file; the ServiceMonitor uses it too |
 | `metrics.serviceMonitor.*` | off | Prometheus Operator; set `bearerTokenSecret` when a metrics token is configured |
 | `networkPolicy.enabled` | `true` | Ingress to 8443 from `ingressFrom` (empty = anywhere) |
-| `networkPolicy.restrictEgress` | `true` | Egress only to DNS, the chosen database and `extraEgress` (for APNs, 443) |
+| `networkPolicy.restrictEgress` | `true` | Egress only to DNS, the chosen database and `extraEgress` (for APNs or FCM, 443) |
 | `networkPolicy.dns.namespaceSelector` / `podSelector` | `kube-system`, `k8s-app: kube-dns` | Where DNS egress may go. Change them if your resolver pods are labeled differently, or DNS stops resolving |
 
 The chart refuses combinations that cannot work: more than one relay-sync
@@ -378,7 +379,7 @@ settings above (no operator API, no TLS, no backups without acknowledgment,
 an unpinned bundled image, an external CIDR that is too broad or contains a
 metadata address),
 a snapshot PVC with a database or with `split`, `allowlist` without hosts. It
-also refuses APNs settings outside `tunnel.apns.*`.
+also refuses APNs settings outside `tunnel.apns.*` and FCM settings outside `tunnel.fcm.*`.
 
 ## Security
 
@@ -388,7 +389,7 @@ also refuses APNs settings outside `tunnel.apns.*`.
 - No Kubernetes API access: the service account has no token mounted.
 - No secret in the environment: the database URL (or, for `cnpg` and
   `bundled`, the `pgpass` file and CA next to a password-free DSN),
-  `config.existingSecret` and the APNs key are files mounted `0400` (with `fsGroup` the kubelet adds group
+  `config.existingSecret`, the APNs key and the FCM key are files mounted `0400` (with `fsGroup` the kubelet adds group
   read: `0440`, group 65532). The relay reads any setting `X` from `X_FILE` or
   from `$LANGSTROTH_RELAY_SECRETS_DIR/X` when `X` itself is unset, and refuses to
   start when one of those files can't be read or is empty (a wrong
@@ -430,7 +431,7 @@ hops; a header from any other peer is ignored.
   bundled Postgres has nightly dumps (see Database). Connect with
   `sslmode=verify-full` and the server's CA. The relay holds ciphertext only,
   but the database also holds push tokens and pairing state: keep its dumps
-  apart from the APNs key (together they are a push channel to every phone).
+  apart from the APNs and FCM keys (together they are a push channel to every phone).
 - **Migrations** run at startup in one transaction under a transaction-scoped
   Postgres advisory lock, so pods starting together can't race; it is safe
   behind a transaction-pooling PgBouncer (a session lock would leak there).

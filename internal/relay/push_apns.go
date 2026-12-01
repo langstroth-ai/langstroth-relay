@@ -124,6 +124,9 @@ func (s *APNsPushSender) allowed(topic string) bool {
 	return false
 }
 
+// PushProviders implements pushProviderLister.
+func (s *APNsPushSender) PushProviders() []string { return []string{PushProviderAPNs} }
+
 // Send implements PushSender.
 func (s *APNsPushSender) Send(ctx context.Context, hostID, pid string, tok PushToken, ct []byte, prio, collapse string) error {
 	_, err := s.SendDetailed(ctx, hostID, pid, tok, ct, prio, collapse)
@@ -132,6 +135,9 @@ func (s *APNsPushSender) Send(ctx context.Context, hostID, pid string, tok PushT
 
 // SendDetailed implements DetailedPushSender.
 func (s *APNsPushSender) SendDetailed(ctx context.Context, hostID, pid string, tok PushToken, ct []byte, prio, collapse string) (PushOutcome, error) {
+	if p := tok.ProviderName(); p != PushProviderAPNs {
+		return PushOutcome{Service: p, Reason: "this relay has no " + p + " sender"}, fmt.Errorf("%w: %s", ErrPushProviderUnavailable, p)
+	}
 	sandbox := tok.Env == "development"
 	switch s.Env {
 	case APNsEnvSandbox:
@@ -271,16 +277,33 @@ func apnsPushSenderFrom(getenv func(string) string) (*APNsPushSender, error) {
 }
 
 // pushSenderFromEnv is New's fallback when Options.PushSender is nil and the
-// tunnel is on. A misconfiguration is logged and leaves push off.
+// tunnel is on: the APNs sender, the FCM sender, or a PushDispatcher over
+// both. A misconfigured provider is logged and left off; the other one still
+// works.
 func pushSenderFromEnv() PushSender {
-	s, err := APNsPushSenderFromEnv()
+	a, err := APNsPushSenderFromEnv()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "langstroth-relay: %v; tunnel push stays off\n", err)
-		return nil
+		fmt.Fprintf(os.Stderr, "langstroth-relay: %v; APNs push stays off\n", err)
+		a = nil
 	}
-	if s == nil {
-		return nil
+	if a != nil {
+		fmt.Fprintf(os.Stderr, "langstroth-relay: tunnel push via APNs (topics %s; default %s; env %s)\n", strings.Join(a.Topics, ", "), a.Client.Topic, a.Env)
 	}
-	fmt.Fprintf(os.Stderr, "langstroth-relay: tunnel push via APNs (topics %s; default %s; env %s)\n", strings.Join(s.Topics, ", "), s.Client.Topic, s.Env)
-	return s
+	f, err := FCMPushSenderFromEnv()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "langstroth-relay: %v; FCM push stays off\n", err)
+		f = nil
+	}
+	if f != nil {
+		fmt.Fprintf(os.Stderr, "langstroth-relay: tunnel push via FCM (project %s; apps %s)\n", f.Client.ProjectID, strings.Join(f.Apps, ", "))
+	}
+	switch {
+	case a != nil && f != nil:
+		return &PushDispatcher{APNs: a, FCM: f}
+	case a != nil:
+		return a
+	case f != nil:
+		return f
+	}
+	return nil
 }

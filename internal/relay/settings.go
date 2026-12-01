@@ -158,6 +158,9 @@ var relaySettingGroups = []settingGroup{
 		{"LANGSTROTH_RELAY_APNS_TOPIC", "unset", "Bundle id of the iPhone app build you publish (the default topic)."},
 		{"LANGSTROTH_RELAY_APNS_TOPICS", "unset", "More bundle ids this relay may push to, comma-separated."},
 		{"LANGSTROTH_RELAY_APNS_ENV", "auto", "auto (the environment each phone reports), sandbox or production."},
+		{"LANGSTROTH_RELAY_FCM_CREDENTIALS_FILE", "unset", "Path of the Firebase service-account JSON key for Android push (FCM). Owner-only (chmod 600); never inline. FCM push is off unless this and LANGSTROTH_RELAY_FCM_APPS are set."},
+		{"LANGSTROTH_RELAY_FCM_PROJECT_ID", "the key's project_id", "The Firebase project id the Android app build is registered in."},
+		{"LANGSTROTH_RELAY_FCM_APPS", "unset", "Android package names this relay may push to, comma-separated."},
 	}},
 	{"Tenancy", []relaySetting{
 		{"LANGSTROTH_RELAY_TENANCY", "unset (off)", "Tenancy config JSON, normally from LANGSTROTH_RELAY_TENANCY_FILE: several organisations on one relay (docs/tenancy.md). Needs LANGSTROTH_RELAY_METRICS_TOKEN; refused with LANGSTROTH_RELAY_TENANTS, LANGSTROTH_RELAY_ACCESS_TOKENS or the GitHub routes."},

@@ -18,6 +18,8 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+
+	"github.com/langstroth-ai/langstroth-relay/internal/fcm"
 )
 
 // The relay side of hive-tunnel/1: phone ↔ home host remote access through the
@@ -289,7 +291,8 @@ func (h *tunnelHub) register(mux *http.ServeMux) {
 const tunnelBilling = "none"
 
 func (h *tunnelHub) handleInfo(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{"versions": []int{tunnelVersion}, "push": h.push != nil, "billing": tunnelBilling})
+	writeJSON(w, http.StatusOK, map[string]any{"versions": []int{tunnelVersion}, "push": h.push != nil, "billing": tunnelBilling,
+		"pushProviders": pushProvidersOf(h.push)})
 }
 
 // upgrade enforces the subprotocol (426 otherwise), upgrades, clears the
@@ -363,6 +366,9 @@ type relayMsg struct {
 	// auth
 	Cred string          `json:"cred"`
 	Apns json.RawMessage `json:"apns"`
+	// Push is the provider-neutral token member (FCM); a phone sends apns
+	// or push, never both.
+	Push json.RawMessage `json:"push"`
 	// enroll (phone) / control requests
 	Eid      string          `json:"eid"`
 	Tag      string          `json:"tag"`
@@ -796,7 +802,11 @@ func (h *tunnelHub) handlePush(ctl *hostCtl, m relayMsg) {
 		if o != nil {
 			attrs = append(attrs, "service", o.Service, "env", o.Env, "topic", o.Topic, "status", o.Status, "reason", o.Reason)
 			if o.ID != "" {
-				attrs = append(attrs, "apns_id", o.ID)
+				idKey := "apns_id"
+				if o.Service == PushProviderFCM {
+					idKey = "fcm_id"
+				}
+				attrs = append(attrs, idKey, o.ID)
 			}
 		} else if detail != "" {
 			attrs = append(attrs, "reason", detail)
@@ -862,6 +872,13 @@ func (h *tunnelHub) handlePush(ctl *hostCtl, m relayMsg) {
 		err = h.push.Send(ctx, ctl.hostID, m.PID, *tok, ct, prio, m.Collapse)
 	}
 	if err != nil {
+		if errors.Is(err, ErrPushRateLimited) {
+			// The push service asked the relay to slow down (FCM 429): the
+			// host's existing rate_limited handling backs off this phone.
+			detail := "the push service is rate limiting this relay"
+			result("rate_limited", detail, outcome)
+			return
+		}
 		if errors.Is(err, ErrPushTokenGone) {
 			// The push service says the token is dead: forget it, so later
 			// pushes ack no_push_token until the phone re-registers.
@@ -1061,7 +1078,32 @@ func parseApns(raw json.RawMessage) (tok *PushToken, set bool, ok bool) {
 		return nil, false, false
 	}
 	t.Token = strings.ToLower(t.Token)
+	t.Provider, t.App = PushProviderAPNs, ""
 	return &t, true, true
+}
+
+// parsePush validates the optional push member (provider-neutral; FCM
+// today): absent → (nil, false), null → (nil, true) = clear, object →
+// token. {"provider":"fcm","token":<1–4096 printable ASCII>,"app":<package>}.
+// Whether this relay pushes to the app is decided per push, as for an APNs
+// topic, so a misconfigured relay never locks the phone out.
+func parsePush(raw json.RawMessage) (tok *PushToken, set bool, ok bool) {
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 {
+		return nil, false, true
+	}
+	if string(raw) == "null" {
+		return nil, true, true
+	}
+	var p struct {
+		Provider string `json:"provider"`
+		Token    string `json:"token"`
+		App      string `json:"app"`
+	}
+	if json.Unmarshal(raw, &p) != nil || p.Provider != PushProviderFCM || !fcm.ValidToken(p.Token) || !fcm.ValidApp(p.App) {
+		return nil, false, false
+	}
+	return &PushToken{Provider: PushProviderFCM, Token: p.Token, App: p.App}, true, true
 }
 
 func (h *tunnelHub) admitSession(ctx context.Context, c *tconn, hostID string, nonce []byte, m *relayMsg) *tunnelError {
@@ -1087,6 +1129,16 @@ func (h *tunnelHub) admitSession(ctx context.Context, c *tconn, hostID string, n
 	apns, setApns, ok := parseApns(m.Apns)
 	if !ok {
 		return terr(tcProtocol, "malformed apns")
+	}
+	push, setPush, ok := parsePush(m.Push)
+	if !ok {
+		return terr(tcProtocol, "malformed push")
+	}
+	if len(bytes.TrimSpace(m.Apns)) > 0 && len(bytes.TrimSpace(m.Push)) > 0 {
+		return terr(tcProtocol, "send apns or push, not both")
+	}
+	if setPush {
+		apns, setApns = push, true
 	}
 	// 3. Admission status.
 	st, err := h.hostStatus(ctx, hostID, false)

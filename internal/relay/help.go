@@ -97,7 +97,8 @@ ENVIRONMENT
     anything but 0;
   - LANGSTROTH_RELAY_ROUTES is not all or tunnel, or is tunnel with the
     tunnel off;
-  - an APNs key, key id or team id is set while LANGSTROTH_RELAY_TUNNEL is off;
+  - an APNs key, key id or team id, or LANGSTROTH_RELAY_FCM_CREDENTIALS_FILE,
+    is set while LANGSTROTH_RELAY_TUNNEL is off;
   - LANGSTROTH_RELAY_REQUIRE_DB is on without DATABASE_URL, or Postgres can't
     be reached or migrated;
   - LANGSTROTH_RELAY_MAILBOXES is not on, off or token, or is token on a
@@ -142,7 +143,7 @@ var helpTopics = map[string]helpTopic{
 	"membership":      {"roster mode (LANGSTROTH_RELAY_MEMBERSHIP)", textTopic(membershipHelp)},
 	"mailboxes":       {"approval mailboxes for code-match approval (LANGSTROTH_RELAY_MAILBOXES)", textTopic(mailboxesHelp)},
 	"tunnel":          {"the phone tunnel between the Ligus iPhone app and ligus serve", textTopic(tunnelHelp)},
-	"push":            {"push notifications to your own iPhone app build (APNs)", textTopic(pushHelp)},
+	"push":            {"push notifications to your own iPhone (APNs) and Android (FCM) app builds", textTopic(pushHelp)},
 	"backup":          {"what to back up and how to restore", textTopic(backupHelp)},
 	"troubleshooting": {"common failures and their fixes", textTopic(troubleshootingHelp)},
 	"check":           {"the check command", commandTopic("check")},
@@ -478,7 +479,7 @@ code_used, link_codes_full, link_code_rate, link_code_attempts. Metric:
 hive_relay_link_codes. docs/reference.md, "Short link codes".
 `
 
-const tunnelHelp = `Tunnel: the Ligus iPhone app to a ligus serve host
+const tunnelHelp = `Tunnel: the Ligus phone app to a ligus serve host
 
 The tunnel lets the phone app reach a "ligus serve" host through the relay,
 with no VPN and no inbound port on the host. Phone and host run a Noise
@@ -495,7 +496,8 @@ LANGSTROTH_RELAY_ACCESS_TOKENS), a host's first registration must present a
 token that passes it ("ligus remote enable --reg-token ...").
 
 Routes (WebSockets need the subprotocol hive-tunnel.1):
-  GET  /v1/tunnel/info      {"versions":[1],"push":bool,"billing":"none"}
+  GET  /v1/tunnel/info      {"versions":[1],"push":bool,"billing":"none",
+                            "pushProviders":["apns","fcm"]}
   GET  /v1/tunnel/host      host control socket
   GET  /v1/tunnel/accept    host data socket per phone session
   GET  /v1/tunnel/connect   phone
@@ -510,14 +512,17 @@ host: LANGSTROTH_RELAY_TUNNEL_PUSH_RATE, _BURST, _PER_DAY. Push itself:
 reports the tunnel and push state.
 `
 
-const pushHelp = `Push: notifications from your own relay (APNs)
+const pushHelp = `Push: notifications from your own relay (APNs and FCM)
 
-Push goes out only through the tunnel, and APNs accepts a push only when it
-is signed with a key from the Apple developer team that publishes the app. So
-your relay can push to iPhone app builds you sign under your own Apple
-developer account, not to someone else's build. Without push, "ligus serve"
-falls back to ntfy when it is configured.
+Push goes out only through the tunnel. The relay forwards the host's
+end-to-end encrypted payload and routing ids; it never sees what a
+notification says. Each push service accepts a push only from the app's own
+publisher, so your relay can push to app builds you publish yourself:
+iPhone builds signed under your Apple developer account (APNs) and Android
+builds registered in your Firebase project (FCM). Without push, "ligus
+serve" falls back to ntfy when it is configured.
 
+iPhone (APNs)
 1. In the Apple developer portal (Certificates, Identifiers & Profiles,
    Keys) create a key with Apple Push Notifications service enabled.
    Download the .p8 once; note its Key ID and your Team ID.
@@ -534,15 +539,41 @@ falls back to ntfy when it is configured.
    LANGSTROTH_RELAY_APNS_TOPICS lists more bundle ids (a dev build next to
    the App Store build). LANGSTROTH_RELAY_APNS_ENV: auto (default; follows
    what each phone reports), sandbox or production.
-3. Check: the log says "tunnel push via APNs", and GET /v1/tunnel/info
-   reports "push": true ("langstroth-relay check --url URL" shows it).
+3. Check: the log says "tunnel push via APNs".
 
-An incomplete APNs configuration or a key that doesn't parse is logged and
-leaves push off; the relay still starts. APNs settings on a process whose
-tunnel is off stop it from starting (keep the key on the tunnel pod only).
+Android (FCM)
+1. In the Firebase console, open the project your Android build is
+   registered in (its google-services.json). Under Project settings,
+   Service accounts, generate a new private key. Save the JSON on the relay
+   host only, owner-only: chmod 600 (the relay refuses a file others can
+   read). Never put it in a repository, a workspace or the environment.
+2. Run the relay with the tunnel on and the key:
+
+     LANGSTROTH_RELAY_TUNNEL=open \
+     LANGSTROTH_RELAY_FCM_CREDENTIALS_FILE=/secrets/fcm-service-account.json \
+     LANGSTROTH_RELAY_FCM_APPS=<your app's package name> \
+     langstroth-relay
+
+   LANGSTROTH_RELAY_FCM_PROJECT_ID overrides the project id (default: the
+   key's project_id). LANGSTROTH_RELAY_FCM_APPS takes several package names,
+   comma-separated (a debug build next to the release).
+3. Check: the log says "tunnel push via FCM".
+
+Both can be on at once. GET /v1/tunnel/info then reports "push": true and
+"pushProviders": ["apns","fcm"] ("langstroth-relay check --url URL" shows
+it); a phone offers push only when its own service is listed. The relay
+talks only to Google's fixed endpoints (fcm.googleapis.com and
+oauth2.googleapis.com, port 443): allow them in your egress rules.
+
+An incomplete configuration or a key that doesn't parse is logged and leaves
+that service off; the relay still starts. Push settings on a process whose
+tunnel is off stop it from starting (keep the keys on the tunnel pod only).
 Every push is logged as "tunnel push" with a result (sent, no_push_token,
 push_failed, rate_limited, revoked, push_unavailable), never the device
-token or the payload.
+token, the payload or a key. When FCM answers 429 the relay waits before
+pushing to that phone again (Retry-After, else 30 s doubling to 15 min) and
+acks rate_limited; when FCM calls a token UNREGISTERED the relay forgets it
+and the phone registers a new one on its next connect.
 `
 
 const backupHelp = `Backup and restore
@@ -632,8 +663,8 @@ Postgres (DATABASE_URL): not covered by the built-in backups
 Memory only (no DATABASE_URL, no LANGSTROTH_RELAY_DATA_DIR): nothing to back
 up; everything is lost on restart.
 
-Keep backups apart from the APNs key: together they are a push channel to
-every registered phone. The token issuer's private key (from keygen) is not
+Keep backups apart from the APNs key and the FCM service-account key:
+together they are a push channel to every registered phone. The token issuer's private key (from keygen) is not
 on the relay; back it up wherever you issue tokens.
 
 Check: langstroth-relay check (the "backup" line: how many backups, the
@@ -706,8 +737,9 @@ The phone can't connect through the tunnel
   more. More than one relay process: route the tunnel to one of them.
 
 No push notifications
-  /v1/tunnel/info shows "push": false: the APNs settings are incomplete or
-  the key doesn't parse (the startup log says which). See
+  /v1/tunnel/info shows "push": false: the APNs or FCM settings are
+  incomplete or the key doesn't parse (the startup log says which). An
+  Android phone needs "fcm" in "pushProviders", an iPhone "apns". See
   "langstroth-relay help push".
 
 Clients refuse the URL

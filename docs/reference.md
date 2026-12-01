@@ -141,15 +141,19 @@ names (`LANGSTROTH_RELAY_TRUSTED_PROXIES`), with IPv6 keyed on its /64.
 | `LANGSTROTH_RELAY_APNS_TOPIC` | empty | bundle id of the iPhone app build you publish (the default APNs topic) |
 | `LANGSTROTH_RELAY_APNS_TOPICS` | empty | more bundle ids this relay may push to, comma-separated (for example the App Store build and a dev build). Either this or `LANGSTROTH_RELAY_APNS_TOPIC` is enough; without `LANGSTROTH_RELAY_APNS_TOPIC` the first one is the default |
 | `LANGSTROTH_RELAY_APNS_ENV` | `auto` | `auto` (the environment each phone reports with its token: `development` → sandbox, `production` → production), `sandbox` or `production` |
+| `LANGSTROTH_RELAY_FCM_CREDENTIALS_FILE` | empty | path of the Firebase service-account JSON key for Android push (FCM). Owner-only (`chmod 600`; a file others can read, or group can write, is refused); there is no inline form. FCM push is **off** unless this and `LANGSTROTH_RELAY_FCM_APPS` are set. See [Push from your own relay](#push-from-your-own-relay) |
+| `LANGSTROTH_RELAY_FCM_PROJECT_ID` | the key's `project_id` | the Firebase project the Android app build is registered in |
+| `LANGSTROTH_RELAY_FCM_APPS` | empty | Android package names this relay may push to, comma-separated (for example the release and a debug build) |
 
 Storage selection: `DATABASE_URL` → Postgres; else `LANGSTROTH_RELAY_DATA_DIR` →
 memory+snapshot; else in-memory only.
 
 **Pod roles.** `LANGSTROTH_RELAY_ROUTES=tunnel` serves only `/v1/tunnel/*`,
 `/v1/health` and `/metrics` (the Helm chart sets it on the tunnel pod, so
-pairing has one store, on relay-sync). APNs settings on a process whose tunnel
-is off are refused at startup: push only goes out through the tunnel, so keep
-the APNs key on the tunnel pod alone.
+pairing has one store, on relay-sync). Push keys (APNs settings,
+`LANGSTROTH_RELAY_FCM_CREDENTIALS_FILE`) on a process whose tunnel is off are
+refused at startup: push only goes out through the tunnel, so keep the keys on
+the tunnel pod alone.
 
 **Settings from files.** Any setting `X` above (and `DATABASE_URL`) that is
 unset in the environment is read from the file named by `X_FILE` (for example
@@ -158,7 +162,8 @@ unset in the environment is read from the file named by `X_FILE` (for example
 `LIGUS_RELAY_*` name there stops the relay at startup), so secrets can be mounted
 files instead of environment variables. The environment wins over
 `X_FILE`, which wins over the directory; one trailing newline is trimmed.
-`LANGSTROTH_RELAY_APNS_KEY_FILE` keeps its own meaning (the path of the key). The
+`LANGSTROTH_RELAY_APNS_KEY_FILE` and `LANGSTROTH_RELAY_FCM_CREDENTIALS_FILE` keep
+their own meaning (the path of the key). The
 relay refuses to start when any `LANGSTROTH_RELAY_*_FILE` or `DATABASE_URL_FILE`
 it is given, or any file in `LANGSTROTH_RELAY_SECRETS_DIR`, can't be read or is
 empty: an unreadable file would otherwise read as unset, and an unset
@@ -863,7 +868,7 @@ they authenticate themselves, so they bypass the bearer-token gate):
 
 | Route | Who | What |
 |---|---|---|
-| `GET /v1/tunnel/info` | anyone | `{"versions":[1],"push":bool,"billing":"none"}` (`404` when off) |
+| `GET /v1/tunnel/info` | anyone | `{"versions":[1],"push":bool,"billing":"none","pushProviders":[…]}` (`404` when off). `pushProviders` lists the push services this relay can deliver to: `"apns"`, `"fcm"`, both or none (`[]`); a phone offers push only when its own service is listed |
 | `GET /v1/tunnel/host` | host | control socket: Ed25519-signed challenge; `host_id = H(host key)`, registered implicitly on first connect |
 | `GET /v1/tunnel/accept?sid=…` | host | one data socket per phone session (`sid` is single-use, valid 10 s) |
 | `GET /v1/tunnel/connect?host=…` | phone | host-signed `hpc1` credential + proof-of-possession signature (or a pairing-window tag to enroll), then a 1:1 splice to the host |
@@ -871,8 +876,9 @@ they authenticate themselves, so they bypass the bearer-token gate):
 
 What the relay stores (both backends; part of the snapshot / database):
 registered hosts `(host_id, pub, created_at, last_seen)`, revoked phones
-`(host_id, pid, exp)` until their credentials would have expired, and APNs push
-tokens. It never holds a key that opens session traffic.
+`(host_id, pid, exp)` until their credentials would have expired, and push
+tokens (one per phone: an APNs device token, or an FCM registration token and
+its package name). It never holds a key that opens session traffic.
 
 Limits (spec defaults): 8 KiB text / 65 535 B binary messages; 8 concurrent
 sessions per host and 3 per phone; 60 sessions opened per host per minute; 30
@@ -900,8 +906,9 @@ protocol value kept for wire compatibility; this relay always reports
 **Push on a self-hosted relay.** Without a `PushSender` host pushes are acked
 `push_unavailable`, and `ligus serve` falls back to ntfy when it's configured.
 APNs only accepts a push signed with a key from the Apple developer team that
-publishes the app, so a relay can push only to builds of the Ligus app its
-operator publishes (see below). It can't push to someone else's App Store
+publishes the app, and FCM only one from a service account of the Firebase
+project the Android app is registered in, so a relay can push only to builds
+of the Ligus apps its operator publishes (see below). It can't push to someone else's App Store
 build. Proposed (not built): an optional push gateway run by the app's
 publisher that accepts the same end-to-end encrypted `ct` from a self-hosted
 relay and forwards it to APNs, so the gateway sees only ciphertext plus the
@@ -909,6 +916,13 @@ device token. It would need its own abuse controls (a per-relay key and rate
 limits).
 
 ## Push from your own relay
+
+Your relay can push to app builds you publish yourself: iPhone builds signed
+under your Apple developer account (APNs) and Android builds registered in
+your Firebase project (FCM). Either or both. Payloads stay end-to-end
+encrypted: the relay forwards the host's ciphertext and routing ids only.
+
+### iPhone (APNs)
 
 If you build and sign the iPhone app under your own Apple developer account,
 your relay can push to it with the built-in APNs sender:
@@ -961,9 +975,87 @@ that same detail in the ack (`"diag": true` on its `push`; `ligus remote
 push-test` does): the ack then carries `"detail"`. Without `diag` acks are
 unchanged.
 
+### Android (FCM)
+
+If you build the Android app with your own Firebase project (your
+`google-services.json`), your relay can push to it with the built-in FCM
+sender. It can run next to the APNs sender.
+
+1. In the Firebase console open that project, then **Project settings →
+   Service accounts → Generate new private key**. Copy the JSON to the relay
+   host only, owner-only (`chmod 600`; in Kubernetes a Secret mounted `0400`).
+   Never commit it, paste it into a workspace or put it in the environment;
+   the relay reads it from the file and refuses one that others can read.
+2. Run the relay with the tunnel on and the key configured:
+
+   ```sh
+   LANGSTROTH_RELAY_TUNNEL=open \
+   LANGSTROTH_RELAY_FCM_CREDENTIALS_FILE=/secrets/fcm-service-account.json \
+   LANGSTROTH_RELAY_FCM_APPS=<your app's package name> \
+   langstroth-relay
+   ```
+
+   The relay logs `tunnel push via FCM (project …; apps …)`, and
+   `GET /v1/tunnel/info` reports `"push": true` and `"fcm"` in
+   `pushProviders`. `LANGSTROTH_RELAY_FCM_PROJECT_ID` overrides the key's
+   `project_id`. An incomplete configuration, or a key that doesn't parse or
+   that others can read, is logged and leaves FCM off; the relay still starts.
+3. Allow egress to `fcm.googleapis.com` and `oauth2.googleapis.com` on 443
+   (the Helm chart: `networkPolicy.extraEgress`). Those two hosts are fixed:
+   a key file whose `token_uri` names anything else is refused, and the
+   sender never follows redirects.
+
+**Registration (phone → relay).** The phone's `auth` message carries an
+optional `push` member next to `apns`:
+
+```json
+"push": {"provider": "fcm", "token": "<FCM registration token>", "app": "<package name>"}
+```
+
+`provider` is `fcm`; `token` is 1–4096 printable ASCII characters with no
+spaces; `app` is an Android package name. `null` clears the phone's token;
+absent leaves it as it is. A phone sends `apns` or `push`, never both (both
+present, or a malformed `push`, closes the connection with `4000 protocol`).
+The relay keeps the last token received per `(host_id, pid)`, whatever its
+service, so a phone that switches is routed by its newest token. Older relays
+ignore `push`: they just never push to Android.
+
+**What goes to Google.** A data-only message (no `notification` block, so
+Google never has a title or text to show):
+
+```json
+{"message": {"token": "<registration token>",
+  "data": {"v": "1", "hid": "<host_id>", "pid": "<pid>", "ct": "<b64u ct>"},
+  "android": {"priority": "HIGH" | "NORMAL", "ttl": "3600s",
+              "collapse_key": "<collapse>", "restricted_package_name": "<app>"}}}
+```
+
+`ct` is the host's end-to-end encrypted payload, forwarded untouched (at most
+2,048 bytes, inside FCM's 4 KB data limit); `prio` `high` → `HIGH`, otherwise
+`NORMAL`; `collapse` passes through as given and is left out when empty.
+`restricted_package_name` pins the message to the package the phone reported.
+
+**Answers.** FCM `UNREGISTERED` (HTTP 404): the relay forgets the token and
+acks `push_failed` (a 404 without that code, as a wrong project id gives,
+keeps the token); later pushes ack `no_push_token` until the phone
+reconnects with a new one. 429 / `RESOURCE_EXHAUSTED` / `QUOTA_EXCEEDED`: the
+relay acks `rate_limited`, keeps the token and doesn't call FCM for that phone
+again until `Retry-After` (at most 1 h) has passed, or, without one, 30 s,
+doubling up to 15 min. A package not in `LANGSTROTH_RELAY_FCM_APPS` acks
+`push_failed` (`"app not allowed on this relay"`) and keeps the token. A
+phone whose token is for a service this relay has no sender for (FCM on an
+APNs-only relay, or the reverse) acks `push_failed` for that phone only,
+never `push_unavailable`, which hosts take to mean "no push on this relay at
+all". Anything else is `push_failed` with FCM's status and error code. The
+`tunnel push` log line has `service fcm`, the `topic` (the package), HTTP
+`status`, `reason` (FCM's error code) and `fcm_id`; never the registration
+token, the ciphertext, the key or the access token.
+
+### Your own policy or sender
+
 A downstream build can inject its own `TunnelPolicy` (host admission: hosts
 can be `pending` — enrollment works, sessions get `4006`; pending hosts unseen
-for 30 days are forgotten) and an APNs `PushSender` through
+for 30 days are forgotten) and a `PushSender` through
 `New(Options{...})` (below).
 
 ## Extending (seams)
@@ -986,9 +1078,13 @@ Seams:
   default).
 - **`TunnelPolicy`** / **`PushSender`** — relay-tunnel host admission and
   access (`nil` = `LANGSTROTH_RELAY_TUNNEL` env policy), and end-to-end
-  encrypted push delivery (`nil` = the built-in APNs sender when
-  `LANGSTROTH_RELAY_APNS_*` is set, else unavailable). The sender itself is the
-  importable `github.com/langstroth-ai/langstroth-relay/apns` package; a sender that wraps
-  `relay.ErrPushTokenGone` makes the relay forget that phone's token. A `Store` that also implements
+  encrypted push delivery (`nil` = the built-in APNs and/or FCM senders when
+  `LANGSTROTH_RELAY_APNS_*` / `LANGSTROTH_RELAY_FCM_*` are set, else
+  unavailable). The senders are the `internal/apns` and `internal/fcm`
+  packages; a sender that wraps `relay.ErrPushTokenGone` makes the relay
+  forget that phone's token, one that wraps `relay.ErrPushRateLimited` acks
+  `rate_limited`, and one that wraps `relay.ErrPushProviderUnavailable` acks
+  `push_failed` for that phone. A sender without a `PushProviders() []string`
+  method is listed as `["apns"]` in `pushProviders`. A `Store` that also implements
   `TunnelStore` keeps tunnel state durable (both built-in backends do).
 

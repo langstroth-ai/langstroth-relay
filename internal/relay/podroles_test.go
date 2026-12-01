@@ -45,6 +45,12 @@ func TestRoutesAndAPNsConfig(t *testing.T) {
 	if apnsWithoutTunnelError(env(map[string]string{"LANGSTROTH_RELAY_APNS_KEY": "k", "LANGSTROTH_RELAY_TUNNEL": "allowlist"})) != nil {
 		t.Error("APNs on the tunnel pod is fine")
 	}
+	if apnsWithoutTunnelError(env(map[string]string{"LANGSTROTH_RELAY_FCM_CREDENTIALS_FILE": "/secrets/fcm.json"})) == nil {
+		t.Error("an FCM key on a tunnel-off (sync) process must be refused")
+	}
+	if apnsWithoutTunnelError(env(map[string]string{"LANGSTROTH_RELAY_FCM_CREDENTIALS_FILE": "/secrets/fcm.json", "LANGSTROTH_RELAY_TUNNEL": "open"})) != nil {
+		t.Error("FCM on the tunnel pod is fine")
+	}
 	if apnsWithoutTunnelError(env(nil)) != nil {
 		t.Error("no APNs, no error")
 	}

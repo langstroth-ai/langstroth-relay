@@ -40,8 +40,9 @@ curl localhost:8443/v1/health   # ok
   sealed requests for code-match approval (approval mailboxes) and the
   6-character codes a person's new device types to link itself; stores
   encrypted attachments (blobs); holds opaque client-signed contact records;
-  and, when turned on, runs the phone tunnel between the Ligus iPhone app and
-  a `ligus serve` host.
+  and, when turned on, runs the phone tunnel between the Ligus phone apps
+  (iPhone and Android) and a `ligus serve` host, with end-to-end encrypted
+  push through APNs and FCM for app builds you publish yourself.
 - **What its operator can see:** ciphertext and its sizes, timing, random
   room ids and client addresses. Never the content.
 
@@ -142,6 +143,8 @@ The ones most deployments touch:
 | `LANGSTROTH_RELAY_WORKSPACE_SCOPE` | `off` | `claims` or `strict`: confine signed tokens to their workspaces |
 | `LANGSTROTH_RELAY_TRUSTED_PROXIES` | empty | proxies whose forwarding header names the client |
 | `LANGSTROTH_RELAY_TUNNEL` | `off` | phone tunnel: `off`, `open` or `allowlist` |
+| `LANGSTROTH_RELAY_APNS_*` | empty | iPhone push (APNs) for your own app build: key file, key id, team id, bundle ids |
+| `LANGSTROTH_RELAY_FCM_CREDENTIALS_FILE` + `LANGSTROTH_RELAY_FCM_APPS` | empty | Android push (FCM) for your own app build: the Firebase service-account key (an owner-only file, `chmod 600`) and the package names; `LANGSTROTH_RELAY_FCM_PROJECT_ID` overrides the key's project |
 | `LANGSTROTH_RELAY_BLOBS` | `on` | encrypted attachments |
 | `LANGSTROTH_RELAY_METRICS_TOKEN` | empty | bearer required on `/metrics` |
 
@@ -165,7 +168,7 @@ All under `/v1`, JSON unless noted. Details: [docs/reference.md](docs/reference.
 | Contacts | `PUT`/`GET`/`DELETE /v1/contacts/{cid}`, `.../drop` |
 | Approval mailboxes | `GET`/`PUT /v1/mailboxes/{mailbox}`, `.../requests`, `.../requests/{rid}`, `.../requests/{rid}/msgs` (long poll): sealed join requests for code-match approval (`LANGSTROTH_RELAY_MAILBOXES`, on by default) |
 | Short link codes | `PUT`/`GET`/`DELETE /v1/mailboxes/{mailbox}/codes/{code}`, `POST /v1/link-codes/{code}`: a short code a new device types instead of the approval address; the relay sees only an Argon2id lookup id and a sealed blob (on and off with the mailboxes) |
-| Phone tunnel | `/v1/tunnel/info`, `host`, `accept`, `connect` (WebSocket, Noise end to end), `revoke` |
+| Phone tunnel | `/v1/tunnel/info` (`push`, `pushProviders`), `host`, `accept`, `connect` (WebSocket, Noise end to end), `revoke` |
 | Tenancy | `GET /v1/tenant`, `GET /v1/tenant/rooms`, `DELETE /v1/tenant/rooms/{id}` |
 | Operations | `GET /` (status page), `GET /v1/health`, `GET /metrics` |
 

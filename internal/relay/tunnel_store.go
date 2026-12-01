@@ -10,7 +10,7 @@ import (
 )
 
 // Durable relay-only tunnel state (spec §15.1): registered hosts, revoked
-// phones and APNs push tokens. Both built-in backends implement TunnelStore
+// phones and push tokens (APNs or FCM). Both built-in backends implement TunnelStore
 // (memory/snapshot and Postgres). It's an optional interface so a downstream
 // Store that predates the tunnel keeps compiling: the relay then falls back to
 // an in-process (non-durable) tunnel store and logs that.
@@ -295,6 +295,11 @@ CREATE TABLE IF NOT EXISTS relay_tunnel_push_tokens (
 -- The bundle id the phone reported with its token ('' = an app that predates
 -- multi-topic relays: the relay's default topic).
 ALTER TABLE relay_tunnel_push_tokens ADD COLUMN IF NOT EXISTS topic TEXT NOT NULL DEFAULT '';
+-- The push service ('apns' for every row from before FCM) and, for FCM, the
+-- Android package name the phone reported. Forward-only: an older relay
+-- ignores both columns.
+ALTER TABLE relay_tunnel_push_tokens ADD COLUMN IF NOT EXISTS provider TEXT NOT NULL DEFAULT 'apns';
+ALTER TABLE relay_tunnel_push_tokens ADD COLUMN IF NOT EXISTS app TEXT NOT NULL DEFAULT '';
 -- The tenant a host registered under (tenancy; '' otherwise). Never updated.
 ALTER TABLE relay_tunnel_hosts ADD COLUMN IF NOT EXISTS tenant TEXT NOT NULL DEFAULT '';
 CREATE INDEX IF NOT EXISTS relay_tunnel_hosts_tenant ON relay_tunnel_hosts (tenant) WHERE tenant <> '';
@@ -372,17 +377,18 @@ func (s *postgresStore) SetTunnelPushToken(ctx context.Context, hostID, pid stri
 		return err
 	}
 	_, err := s.pool.Exec(ctx, `
-INSERT INTO relay_tunnel_push_tokens (host_id, pid, token, env, topic, updated_at) VALUES ($1, $2, $3, $4, $5, $6)
-ON CONFLICT (host_id, pid) DO UPDATE SET token = EXCLUDED.token, env = EXCLUDED.env, topic = EXCLUDED.topic, updated_at = EXCLUDED.updated_at`,
-		hostID, pid, tok.Token, tok.Env, tok.Topic, now)
+INSERT INTO relay_tunnel_push_tokens (host_id, pid, token, env, topic, provider, app, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+ON CONFLICT (host_id, pid) DO UPDATE SET token = EXCLUDED.token, env = EXCLUDED.env, topic = EXCLUDED.topic,
+  provider = EXCLUDED.provider, app = EXCLUDED.app, updated_at = EXCLUDED.updated_at`,
+		hostID, pid, tok.Token, tok.Env, tok.Topic, tok.ProviderName(), tok.App, now)
 	return err
 }
 
 func (s *postgresStore) TunnelPushToken(ctx context.Context, hostID, pid string) (*PushToken, error) {
 	var t PushToken
 	err := s.pool.QueryRow(ctx,
-		`SELECT token, env, topic FROM relay_tunnel_push_tokens WHERE host_id = $1 AND pid = $2`, hostID, pid).
-		Scan(&t.Token, &t.Env, &t.Topic)
+		`SELECT token, env, topic, provider, app FROM relay_tunnel_push_tokens WHERE host_id = $1 AND pid = $2`, hostID, pid).
+		Scan(&t.Token, &t.Env, &t.Topic, &t.Provider, &t.App)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}

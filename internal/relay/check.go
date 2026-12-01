@@ -221,15 +221,29 @@ func runChecks(environ []string, url string) checkReport {
 		add("mailboxes", "ok", "approval mailboxes "+mode, "")
 	}
 	if err := apnsWithoutTunnelError(getenv); err != nil {
-		add("push", "fail", err.Error(), "remove the APNs settings here, or turn the tunnel on")
+		add("push", "fail", err.Error(), "remove the push settings here, or turn the tunnel on")
 	} else if tunnelOff(getenv) {
 		add("push", "skip", "tunnel off, so no push", "")
-	} else if s, err := APNsPushSenderFromEnv(); err != nil {
-		add("push", "warn", err.Error()+"; the relay starts with push off", "see `langstroth-relay help push`")
-	} else if s == nil {
-		add("push", "skip", "APNs not configured; hosts fall back to ntfy if they have it", "")
 	} else {
-		add("push", "ok", "APNs push to "+strings.Join(s.Topics, ", ")+" ("+s.Env+")", "")
+		var on, warns []string
+		if s, err := APNsPushSenderFromEnv(); err != nil {
+			warns = append(warns, err.Error())
+		} else if s != nil {
+			on = append(on, "APNs push to "+strings.Join(s.Topics, ", ")+" ("+s.Env+")")
+		}
+		if s, err := FCMPushSenderFromEnv(); err != nil {
+			warns = append(warns, err.Error())
+		} else if s != nil {
+			on = append(on, "FCM push to "+strings.Join(s.Apps, ", ")+" (project "+s.Client.ProjectID+")")
+		}
+		switch {
+		case len(warns) > 0:
+			add("push", "warn", strings.Join(warns, "; ")+"; the relay starts with that push service off", "see `langstroth-relay help push`")
+		case len(on) == 0:
+			add("push", "skip", "APNs and FCM not configured; hosts fall back to ntfy if they have it", "")
+		default:
+			add("push", "ok", strings.Join(on, "; "), "")
+		}
 	}
 
 	// Storage (no connection is made).
@@ -335,14 +349,19 @@ func probeRelay(base string, add func(name, status, detail, fix string)) {
 		add("tunnel-info", "skip", "tunnel off on this relay", "")
 	case http.StatusOK:
 		var info struct {
-			Versions []int `json:"versions"`
-			Push     bool  `json:"push"`
+			Versions      []int    `json:"versions"`
+			Push          bool     `json:"push"`
+			PushProviders []string `json:"pushProviders"`
 		}
 		if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<12)).Decode(&info); err != nil {
 			add("tunnel-info", "warn", "GET /v1/tunnel/info: unreadable answer: "+err.Error(), "")
 			return
 		}
-		add("tunnel-info", "ok", fmt.Sprintf("tunnel on, versions %v, push %t", info.Versions, info.Push), "")
+		detail := fmt.Sprintf("tunnel on, versions %v, push %t", info.Versions, info.Push)
+		if len(info.PushProviders) > 0 {
+			detail += " (" + strings.Join(info.PushProviders, ", ") + ")"
+		}
+		add("tunnel-info", "ok", detail, "")
 	default:
 		add("tunnel-info", "warn", fmt.Sprintf("GET /v1/tunnel/info: %d", resp.StatusCode), "")
 	}
