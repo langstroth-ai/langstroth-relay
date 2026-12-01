@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -99,12 +98,13 @@ func cmdIssue(args []string) error {
 	return nil
 }
 
-// cmdBootstrapAgent generates a single copy-paste command that stands up a
-// headless agent on a remote box. It mints the agent's identity token, best-
-// effort enrolls it in the workspace roster (with --admin-sub), and assembles
-// the `hivews1:` connection invite — then prints one `brew … && ligus enroll …
-// && ligus worker …` line the developer runs verbatim. The issuer private key
-// stays here (the issuer backend); only the minted agent token leaves.
+// cmdBootstrapAgent prints the steps that stand up a headless Ligus worker on
+// a remote box. It mints the worker's relay access token and, with
+// --admin-sub, best-effort adds it to the relay roster. The workspace itself
+// is joined the way Ligus 0.5 joins every box: a box admission (ligus admit
+// request, an Admin approves with a passkey, ligus admit redeem), never an
+// invite, so no workspace key is printed. The issuer private key stays here;
+// only the minted token leaves.
 func cmdBootstrapAgent(args []string) error {
 	var keyHex, relayURL, room, wsKey, sub, adminSub, label string
 	role := "contributor"
@@ -126,7 +126,8 @@ func cmdBootstrapAgent(args []string) error {
 		case "--room":
 			room = next()
 		case "--ws-key":
-			wsKey = next()
+			next()
+			wsKey = "set"
 		case "--sub":
 			sub = next()
 		case "--admin-sub":
@@ -147,6 +148,9 @@ func cmdBootstrapAgent(args []string) error {
 	}
 	if relayURL == "" || room == "" || sub == "" {
 		return relay.UsageErrorf("--relay, --room, and --sub are required")
+	}
+	if wsKey != "" {
+		return relay.UsageErrorf("--ws-key is no longer taken: a worker gets the workspace key from its box admission (ligus admit request, then ligus admit redeem), never from a command line")
 	}
 	if label == "" {
 		label = strings.NewReplacer(":", "-", "/", "-").Replace(sub)
@@ -175,25 +179,29 @@ func cmdBootstrapAgent(args []string) error {
 	}
 	tok := relay.IssueToken(priv, claims)
 
-	// Assemble the hivews1 connection invite (snake_case, matching the app).
-	conn := map[string]string{"relay_url": relayURL, "room": room}
-	if wsKey != "" {
-		conn["key"] = wsKey
-	}
-	cj, _ := json.Marshal(conn)
-	invite := "hivews1:" + base64.RawURLEncoding.EncodeToString(cj)
-
-	// The one line the developer pastes on the remote box.
-	fmt.Println("# Run on the remote agent box:")
-	fmt.Printf("brew install langstroth-ai/ligus/ligus && \\\n")
-	fmt.Printf("  ligus enroll %q --token %q && \\\n", invite, tok)
-	fmt.Printf("  ligus worker --label %s\n", label)
+	// The steps the developer runs on the remote box. The token goes into an
+	// owner-only file the worker reads (LIGUS_RELAY_ACCESS_TOKEN_FILE), not
+	// onto a command line.
+	fmt.Println("# Run on the remote agent box (macOS or Linux):")
+	fmt.Println("brew install langstroth-ai/ligus/ligus")
+	fmt.Println("export LIGUS_DATA_DIR=~/.ligus-worker")
+	fmt.Println("mkdir -p ~/.config/ligus && (umask 077 && cat > ~/.config/ligus/relay-access-token <<'EOF'")
+	fmt.Println(tok)
+	fmt.Println("EOF")
+	fmt.Println(")")
+	fmt.Println("export LIGUS_RELAY_ACCESS_TOKEN_FILE=~/.config/ligus/relay-access-token")
+	fmt.Println("ligus doctor --require-confined   # agents run sandboxed here")
+	fmt.Printf("ligus admit request --label %s   # or --to ligusaddr1:... from an Admin (ligus admit address)\n", label)
+	fmt.Println("# An Admin approves it with a passkey (desktop: workspace menu > Admit a box...), then:")
+	fmt.Println("ligus admit redeem ligusadmit1:...   # not needed with --to")
+	fmt.Printf("ligus worker --label %s\n", label)
+	fmt.Fprintf(os.Stderr, "\n# The box joins %s only through its admission; the relay URL comes with it (%s).\n", room, relayURL)
 
 	switch {
 	case adminSub != "" && enrolled:
 		fmt.Fprintf(os.Stderr, "\n# Enrolled %s as %s in %s.\n", sub, role, room)
 	case adminSub != "":
-		fmt.Fprintf(os.Stderr, "\n# NOTE: roster enrollment failed — is --admin-sub an owner/admin and the workspace claimed? Add %s via the People pane, or run `ligus join <code>` on the box.\n", sub)
+		fmt.Fprintf(os.Stderr, "\n# NOTE: roster enrollment failed — is --admin-sub an owner/admin and the workspace claimed? Add %s via the People pane, or add it after the box is admitted.\n", sub)
 	default:
 		fmt.Fprintf(os.Stderr, "\n# NOTE: pass --admin-sub <owner-id> to auto-enroll, or add %s via the People pane. Without roster membership, writes to a claimed workspace are refused.\n", sub)
 	}

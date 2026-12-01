@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- **`bootstrap-agent` prints the Ligus 0.5 worker steps.** A worker joins a
+  workspace only through a box admission, so the printed steps now save the
+  minted relay access token owner-only (`LIGUS_RELAY_ACCESS_TOKEN_FILE`),
+  run `ligus admit request`, wait for an Admin to approve it with a passkey,
+  run `ligus admit redeem` and start `ligus worker`. They no longer print
+  `ligus enroll` with a connection invite, and `--ws-key` is refused (exit
+  2): the workspace key reaches the box through its admission, never a
+  command line.
+- **Each release has a GitHub Release page.** The release workflow now
+  creates one for the tag, with the tag's section of this file as its notes
+  and the published images and charts listed (a rerun refreshes the notes).
+
 ## v0.5.0
 
 The relay side of Ligus 0.5: short link codes, so a person's new device

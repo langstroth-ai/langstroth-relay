@@ -369,7 +369,7 @@ Who the caller is comes from a signed hrt1 token's sub:
   - LANGSTROTH_RELAY_MEMBERSHIP_PUBKEY: the relay stays open for unclaimed
     workspaces and uses a signed token, when one is sent, as identity.
 Mint tokens with "langstroth-relay issue"; "langstroth-relay
-bootstrap-agent --admin-sub ..." adds a headless agent to a roster.
+bootstrap-agent --admin-sub ..." adds a headless worker to a roster.
 
 Attested mode (LANGSTROTH_RELAY_MEMBERSHIP=attested, where the workspace's
 own admin devices publish a signed member list and every request carries a

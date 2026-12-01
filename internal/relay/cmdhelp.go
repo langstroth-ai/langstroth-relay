@@ -125,18 +125,21 @@ issuer private key lives, not on the relay.`,
 	},
 	{
 		Name:    "bootstrap-agent",
-		Summary: "print one command that enrolls a headless agent",
+		Summary: "print the steps that set up a headless Ligus worker",
 		Usage:   []string{"langstroth-relay bootstrap-agent --key HEX --relay URL --room ID --sub ID [flags]"},
-		Description: `Prints one command to run on a remote box so a headless Ligus agent joins a
-workspace: it installs ligus, enrolls with a minted token and a connection
-invite, and starts "ligus worker". The issuer key stays here; only the
-agent's token leaves. The command goes to stdout, notes to stderr.`,
+		Description: `Prints the steps to run on a remote box so a headless Ligus worker joins a
+workspace: install ligus, save a minted relay access token owner-only
+(LIGUS_RELAY_ACCESS_TOKEN_FILE), request a box admission (ligus admit
+request), and after an Admin approves it with a passkey, redeem it and start
+"ligus worker". A box joins only through an admission, never an invite, so
+no workspace key is printed. The issuer key stays here; only the worker's
+token leaves. The steps go to stdout (they hold the token), notes to stderr.`,
 		Flags: []flagHelp{
 			{"--key HEX", "issuer private key (from keygen); required"},
 			{"--relay URL", "the relay's base URL; required"},
 			{"--room ID", "the workspace (room) id; required"},
 			{"--sub ID", "the agent's subject, for example github:<agent-id>; required"},
-			{"--ws-key PASS", "workspace passphrase to put in the invite"},
+			{"--ws-key PASS", "refused: the workspace key reaches the box through its admission"},
 			{"--admin-sub ID", "an owner or admin of the workspace: with it the agent is added to the roster (membership on) using a one-hour token for that admin"},
 			{"--role ROLE", "roster role (default contributor)"},
 			{"--label NAME", "worker label (default: the sub with : and / as -)"},
@@ -147,9 +150,9 @@ agent's token leaves. The command goes to stdout, notes to stderr.`,
 		Env:      []string{"(none)"},
 		Exit: []string{
 			"0  printed (a failed roster enrollment is a note on stderr)",
-			"2  usage error: an unknown flag, a missing --key, --relay, --room or --sub",
+			"2  usage error: an unknown flag, a missing --key, --relay, --room or --sub, or --ws-key",
 		},
-		SeeAlso: []string{"ligus help worker", "ligus help box", "langstroth-relay help membership"},
+		SeeAlso: []string{"ligus help worker", "ligus help box", "ligus admit request --help", "langstroth-relay help membership"},
 	},
 	{
 		Name:    "restore",
