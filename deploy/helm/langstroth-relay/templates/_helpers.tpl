@@ -137,6 +137,12 @@ empty. The shape is what the langstroth-postgres library expects.
 {{- if and .Values.tunnel.apns.existingSecret (eq .Values.tunnel.apns.existingSecret .Values.config.existingSecret) -}}
 {{- fail "tunnel.apns.existingSecret must not be config.existingSecret: that Secret is loaded into every pod, relay-sync included. Put the APNs key in a Secret of its own." -}}
 {{- end -}}
+{{- if and .Values.tunnel.fcm.existingSecret (eq .Values.tunnel.fcm.existingSecret .Values.config.existingSecret) -}}
+{{- fail "tunnel.fcm.existingSecret must not be config.existingSecret: that Secret is loaded into every pod, relay-sync included. Put the FCM key in a Secret of its own." -}}
+{{- end -}}
+{{- if and .Values.tunnel.fcm.existingSecret (not .Values.tunnel.fcm.apps) -}}
+{{- fail "tunnel.fcm.apps: list the Android package names this relay pushes to" -}}
+{{- end -}}
 {{- range $k, $_ := .Values.config.env -}}
 {{- if regexMatch "^(LIGUS|HIVE)_RELAY_" $k -}}
 {{- fail (printf "config.env.%s: HIVE_RELAY_* and LIGUS_RELAY_* names are no longer read (the relay refuses to start with one set); use LANGSTROTH_RELAY_%s" $k (regexReplaceAll "^(LIGUS|HIVE)_RELAY_" $k "")) -}}
@@ -146,6 +152,9 @@ empty. The shape is what the langstroth-postgres library expects.
 {{- end -}}
 {{- if regexMatch "^LANGSTROTH_RELAY_APNS_" $k -}}
 {{- fail (printf "config.env.%s: APNs settings reach every pod through config.env; use tunnel.apns.* (the key from tunnel.apns.existingSecret)" $k) -}}
+{{- end -}}
+{{- if regexMatch "^LANGSTROTH_RELAY_FCM_" $k -}}
+{{- fail (printf "config.env.%s: FCM settings reach every pod through config.env; use tunnel.fcm.* (the key from tunnel.fcm.existingSecret)" $k) -}}
 {{- end -}}
 {{- end -}}
 {{- if or (gt (int .Values.sync.replicas) 1) .Values.sync.autoscaling.enabled -}}
@@ -271,6 +280,16 @@ spec:
         - name: LANGSTROTH_RELAY_APNS_ENV
           value: {{ $v.tunnel.apns.env | quote }}
         {{- end }}
+        {{- if and .withApns $v.tunnel.fcm.existingSecret }}
+        - name: LANGSTROTH_RELAY_FCM_CREDENTIALS_FILE
+          value: /etc/langstroth-relay/fcm/{{ $v.tunnel.fcm.credentialsKey }}
+        {{- with $v.tunnel.fcm.projectId }}
+        - name: LANGSTROTH_RELAY_FCM_PROJECT_ID
+          value: {{ . | quote }}
+        {{- end }}
+        - name: LANGSTROTH_RELAY_FCM_APPS
+          value: {{ join "," $v.tunnel.fcm.apps | quote }}
+        {{- end }}
       startupProbe:
         httpGet: { path: /v1/health, port: http }
         periodSeconds: 2
@@ -289,7 +308,7 @@ spec:
         failureThreshold: 3
       resources:
         {{- toYaml .resources | nindent 8 }}
-      {{- if or $v.persistence.enabled (and .withApns $v.tunnel.apns.existingSecret) $v.config.existingSecret (include "langstroth-relay.hasDatabase" $root) $v.metrics.token.existingSecret $v.tenancy.existingSecret }}
+      {{- if or $v.persistence.enabled (and .withApns (or $v.tunnel.apns.existingSecret $v.tunnel.fcm.existingSecret)) $v.config.existingSecret (include "langstroth-relay.hasDatabase" $root) $v.metrics.token.existingSecret $v.tenancy.existingSecret }}
       volumeMounts:
         {{- if $v.tenancy.existingSecret }}
         - name: tenancy
@@ -320,8 +339,13 @@ spec:
           mountPath: /etc/langstroth-relay/apns
           readOnly: true
         {{- end }}
+        {{- if and .withApns $v.tunnel.fcm.existingSecret }}
+        - name: fcm
+          mountPath: /etc/langstroth-relay/fcm
+          readOnly: true
+        {{- end }}
       {{- end }}
-  {{- if or $v.persistence.enabled (and .withApns $v.tunnel.apns.existingSecret) $v.config.existingSecret (include "langstroth-relay.hasDatabase" $root) $v.metrics.token.existingSecret $v.tenancy.existingSecret }}
+  {{- if or $v.persistence.enabled (and .withApns (or $v.tunnel.apns.existingSecret $v.tunnel.fcm.existingSecret)) $v.config.existingSecret (include "langstroth-relay.hasDatabase" $root) $v.metrics.token.existingSecret $v.tenancy.existingSecret }}
   volumes:
     {{- with $v.tenancy.existingSecret }}
     - name: tenancy
@@ -361,6 +385,14 @@ spec:
       secret:
         secretName: {{ $v.tunnel.apns.existingSecret }}
         defaultMode: 0400
+    {{- end }}
+    {{- if and .withApns $v.tunnel.fcm.existingSecret }}
+    - name: fcm
+      secret:
+        secretName: {{ $v.tunnel.fcm.existingSecret }}
+        defaultMode: 0400
+        items:
+          - { key: {{ $v.tunnel.fcm.credentialsKey }}, path: {{ $v.tunnel.fcm.credentialsKey }} }
     {{- end }}
   {{- end }}
   {{- with $v.nodeSelector }}
@@ -403,6 +435,7 @@ podAnnotations). Args: dict root withApns.
 {{- $_ := set $ctx "root" $root -}}
 {{- range (include "langstroth-postgres.clientSecretNames" $ctx | fromJsonArray) }}{{ $names = append $names . }}{{ end -}}
 {{- if and .withApns $v.tunnel.apns.existingSecret }}{{ $names = append $names $v.tunnel.apns.existingSecret }}{{ end -}}
+{{- if and .withApns $v.tunnel.fcm.existingSecret }}{{ $names = append $names $v.tunnel.fcm.existingSecret }}{{ end -}}
 {{- $data := dict "rendered" (include (print $root.Template.BasePath "/secret-db.yaml") $root) -}}
 {{- if include "langstroth-postgres.builtDSN" $ctx }}{{ $_ := set $data "dsn" (include "langstroth-postgres.dsn" $ctx) }}{{ end -}}
 {{- range $n := ($names | uniq | sortAlpha) -}}

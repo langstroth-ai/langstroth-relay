@@ -2,7 +2,40 @@
 
 ## Unreleased
 
+### Added
+
+- **Android push through FCM.** A relay can now push to Android builds of
+  the Ligus app registered in the operator's own Firebase project, next to
+  (or instead of) APNs. Turn it on with
+  `LANGSTROTH_RELAY_FCM_CREDENTIALS_FILE` (the service-account JSON key, an
+  owner-only file: one that others can read is refused, and there is no
+  inline form) and `LANGSTROTH_RELAY_FCM_APPS` (the allowed package names);
+  `LANGSTROTH_RELAY_FCM_PROJECT_ID` overrides the key's project. The phone
+  registers with an optional `push` member in its tunnel `auth`
+  (`{"provider":"fcm","token":…,"app":…}`; `null` clears it), and the relay
+  sends a data-only FCM HTTP v1 message carrying only the host's end-to-end
+  encrypted payload and routing ids (no notification text reaches Google),
+  with `HIGH`/`NORMAL` priority, a 1-hour TTL, the host's collapse key and
+  `restricted_package_name`. `UNREGISTERED` forgets the token; a 429 acks
+  `rate_limited` and backs off that phone (`Retry-After`, else 30 s doubling
+  to 15 min). The sender only talks to `fcm.googleapis.com` and
+  `oauth2.googleapis.com` and never follows redirects. `langstroth-relay
+  help push` and `docs/reference.md` ("Push from your own relay") have the
+  steps; the Helm chart gains `tunnel.fcm.*` (a Secret of its own, on the
+  tunnel pod only).
+- **`pushProviders` in `GET /v1/tunnel/info`**: `["apns"]`, `["fcm"]`,
+  both or `[]`, so a phone offers push only when its own service is there.
+  `push` keeps its meaning (any sender configured).
+
 ### Changed
+
+- **Push tokens record their service.** `relay_tunnel_push_tokens` gains
+  `provider` (`'apns'` for existing rows) and `app`, added in place at
+  startup (forward-only; an older relay ignores both). Snapshots and backups
+  carry the same two fields. Existing `/v1` and `hrt1` formats, the `apns`
+  member and APNs delivery are unchanged. A token for a service the relay
+  has no sender for acks `push_failed` for that phone, never
+  `push_unavailable`.
 
 - **`bootstrap-agent` prints the Ligus 0.5 worker steps.** A worker joins a
   workspace only through a box admission, so the printed steps now save the

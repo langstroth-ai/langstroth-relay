@@ -10,7 +10,8 @@ import (
 )
 
 // Tunnel seams (spec §15.1). The open build wires TunnelPolicyFromEnv and, when
-// LANGSTROTH_RELAY_APNS_* is configured, the built-in APNs PushSender (push_apns.go);
+// LANGSTROTH_RELAY_APNS_* or LANGSTROTH_RELAY_FCM_* is configured, the built-in
+// APNs and/or FCM PushSender (push_apns.go, push_fcm.go);
 // a downstream build can inject its own through Options.
 
 // HostStatus is a registered host's admission status. !Active means "pending": the
@@ -33,14 +34,29 @@ type TunnelPolicy interface {
 	Status(ctx context.Context, hostID string) (HostStatus, error)
 }
 
-// PushToken is a phone's APNs device token, stored per (host_id, pid).
+// PushToken is a phone's push token, stored per (host_id, pid): an APNs
+// device token (the auth message's apns member) or an FCM registration token
+// (its push member). One per phone; the last one received wins.
 type PushToken struct {
-	Token string `json:"token"` // hex
-	Env   string `json:"env"`   // "production" | "development"
+	Token string `json:"token"` // APNs: hex; FCM: the registration token
+	Env   string `json:"env"`   // APNs: "production" | "development"; FCM: ""
 	// Topic is the app's bundle id as the phone reported it (optional; a
 	// phone that predates multi-topic relays leaves it out and gets the
 	// relay's default topic). A relay pushes only to allow-listed topics.
 	Topic string `json:"topic,omitempty"`
+	// Provider is "apns" or "fcm". Empty (a token stored before providers
+	// existed) means APNs.
+	Provider string `json:"provider,omitempty"`
+	// App is the Android package name an FCM token belongs to (FCM only).
+	App string `json:"app,omitempty"`
+}
+
+// ProviderName is Provider with the pre-provider default ("apns").
+func (t PushToken) ProviderName() string {
+	if t.Provider == "" {
+		return PushProviderAPNs
+	}
+	return t.Provider
 }
 
 // PushSender delivers an already-encrypted push (spec §14). nil = push

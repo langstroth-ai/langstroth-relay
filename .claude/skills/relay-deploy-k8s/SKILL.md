@@ -88,7 +88,8 @@ exposed outside the cluster yet.
 
 Ingress or HTTPRoute host, DNS, TLS, and `clientIP.trustedProxies` are
 human decisions. Once given, put them in a values file and rerun step 4.
-Same for turning on the tunnel (`tunnel.mode`) or push.
+Same for turning on the tunnel (`tunnel.mode`) or push (`tunnel.apns.*`,
+`tunnel.fcm.*`): the human creates the key Secrets; never handle the keys.
 
 ## Upgrade, roll back, remove
 

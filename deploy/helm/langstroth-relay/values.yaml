@@ -51,6 +51,18 @@ tunnel:
     topics: []
     # auto | sandbox | production
     env: auto
+  # Built-in FCM push sender for the Android app (tunnel pod only). Off unless
+  # existingSecret is set; the Secret must hold the Firebase service-account
+  # JSON under `credentialsKey`. Like the APNs key it must be its own Secret.
+  # Allow egress to fcm.googleapis.com and oauth2.googleapis.com on 443
+  # (networkPolicy.extraEgress).
+  fcm:
+    existingSecret: ""
+    credentialsKey: service-account.json
+    # Firebase project id; empty = the key's project_id.
+    projectId: ""
+    # Android package names this relay may push to (at least one).
+    apps: []
 
 sync:
   # Exactly one in 2.0 (rendering fails otherwise): pairing codes, SSE

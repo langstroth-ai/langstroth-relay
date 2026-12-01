@@ -154,6 +154,7 @@ anyone, in memory only (state lost on restart). What most deployments set:
 | `LANGSTROTH_RELAY_TOKEN_PUBKEY` (+ `LANGSTROTH_RELAY_WORKSPACE_SCOPE`) | admit only clients with tokens you issue (`langstroth-relay keygen`, `issue`; keep the private key off the relay host) |
 | `LANGSTROTH_RELAY_METRICS_TOKEN` | require a bearer on `/metrics` |
 | `LANGSTROTH_RELAY_TUNNEL` | the phone tunnel (`open` or `allowlist`) |
+| `LANGSTROTH_RELAY_APNS_*`, `LANGSTROTH_RELAY_FCM_*` | push to your own iPhone (APNs) and Android (FCM) app builds ([Push from your own relay](reference.md#push-from-your-own-relay)) |
 | `GOMEMLIMIT` | let Go collect garbage before a small host runs out of memory |
 
 Any setting can come from a file instead (`X_FILE`, or
@@ -211,7 +212,8 @@ membership and contact state.
   relay writes every file atomically (temp file and rename), so a copy
   taken while it runs is consistent per file.
 - The database (and every snapshot backup) holds push tokens and pairing
-  state: keep backups apart from an APNs key, readable only by you.
+  state: keep backups apart from the APNs key and the FCM service-account
+  key, readable only by you.
 - `langstroth-relay help backup` covers both stores, the restore checks and
   the limits.
 

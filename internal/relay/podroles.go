@@ -40,14 +40,15 @@ func tunnelOff(get func(string) string) bool {
 	return m == "" || m == TunnelOff
 }
 
-// apnsWithoutTunnelError refuses APNs settings on a process whose tunnel is off.
+// apnsWithoutTunnelError refuses push credentials (the APNs key, the FCM
+// service-account key) on a process whose tunnel is off.
 func apnsWithoutTunnelError(get func(string) string) error {
 	if !tunnelOff(get) {
 		return nil
 	}
-	for _, k := range []string{"LANGSTROTH_RELAY_APNS_KEY", "LANGSTROTH_RELAY_APNS_KEY_FILE", "LANGSTROTH_RELAY_APNS_KEY_ID", "LANGSTROTH_RELAY_APNS_TEAM_ID"} {
+	for _, k := range []string{"LANGSTROTH_RELAY_APNS_KEY", "LANGSTROTH_RELAY_APNS_KEY_FILE", "LANGSTROTH_RELAY_APNS_KEY_ID", "LANGSTROTH_RELAY_APNS_TEAM_ID", "LANGSTROTH_RELAY_FCM_CREDENTIALS_FILE"} {
 		if strings.TrimSpace(get(k)) != "" {
-			return fmt.Errorf("%s is set but the tunnel is off on this process: APNs keys belong only on the tunnel pod (push goes out through the tunnel); remove it here", k)
+			return fmt.Errorf("%s is set but the tunnel is off on this process: push keys belong only on the tunnel pod (push goes out through the tunnel); remove it here", k)
 		}
 	}
 	return nil

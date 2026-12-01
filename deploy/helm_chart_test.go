@@ -104,6 +104,35 @@ func TestChartAPNsKeyOnlyOnTunnelPod(t *testing.T) {
 	}
 }
 
+// The FCM service-account key reaches the tunnel pod only, never relay-sync,
+// and must come from a Secret of its own.
+func TestChartFCMKeyOnlyOnTunnelPod(t *testing.T) {
+	base := []string{"--set", "postgres.enabled=true", "--set", "postgres.existingSecret=pg", "--set", "tunnel.mode=open"}
+	out := renderChart(t, append(base, "--set", "tunnel.fcm.existingSecret=fcm", "--set", "tunnel.fcm.apps={ai.ligus.app,ai.ligus.app.debug}")...)
+	if d := docOfKind(out, "Deployment", "-sync"); strings.Contains(d, "FCM") || strings.Contains(d, "secretName: fcm") {
+		t.Fatal("relay-sync must not get the FCM key")
+	}
+	d := docOfKind(out, "Deployment", "-tunnel")
+	for _, want := range []string{"LANGSTROTH_RELAY_FCM_CREDENTIALS_FILE", "/etc/langstroth-relay/fcm/service-account.json", "secretName: fcm",
+		`value: "ai.ligus.app,ai.ligus.app.debug"`, "defaultMode: 0400"} {
+		if !strings.Contains(d, want) {
+			t.Fatalf("the tunnel pod should have %q:\n%s", want, d)
+		}
+	}
+	if strings.Contains(d, "LANGSTROTH_RELAY_FCM_PROJECT_ID") {
+		t.Fatal("an empty projectId should leave the key's project_id in charge")
+	}
+	if msg := renderChartErr(t, append(base, "--set", "config.existingSecret=shared", "--set", "tunnel.fcm.existingSecret=shared", "--set", "tunnel.fcm.apps={a.b}")...); !strings.Contains(msg, "tunnel.fcm.existingSecret") {
+		t.Fatalf("sharing config.existingSecret with the FCM Secret must fail, got %q", msg)
+	}
+	if msg := renderChartErr(t, append(base, "--set", "tunnel.fcm.existingSecret=fcm")...); !strings.Contains(msg, "tunnel.fcm.apps") {
+		t.Fatalf("FCM without apps must fail, got %q", msg)
+	}
+	if msg := renderChartErr(t, append(base, "--set", "config.env.LANGSTROTH_RELAY_FCM_CREDENTIALS_FILE=x")...); !strings.Contains(msg, "FCM") {
+		t.Fatalf("FCM settings in config.env must fail, got %q", msg)
+	}
+}
+
 // renderChartErr runs helm template and returns its error output (or "" when
 // it rendered).
 func renderChartErr(t *testing.T, args ...string) string {
