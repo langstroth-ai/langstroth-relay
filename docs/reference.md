@@ -986,6 +986,13 @@ sender. It can run next to the APNs sender.
    host only, owner-only (`chmod 600`; in Kubernetes a Secret mounted `0400`).
    Never commit it, paste it into a workspace or put it in the environment;
    the relay reads it from the file and refuses one that others can read.
+   On platforms whose secrets are environment variables only (Fly), the
+   container image accepts the key base64-encoded in
+   `LANGSTROTH_RELAY_FCM_CREDENTIALS_B64`: its entrypoint writes it to a
+   `0600` file owned by the relay user under `/run/langstroth-relay/`, points
+   `LANGSTROTH_RELAY_FCM_CREDENTIALS_FILE` at it and removes the variable
+   before the relay starts. Set it without putting the key on a command line:
+   `printf 'LANGSTROTH_RELAY_FCM_CREDENTIALS_B64=%s\n' "$(base64 < key.json | tr -d '\n')" | fly secrets import --stage`.
 2. Run the relay with the tunnel on and the key configured:
 
    ```sh

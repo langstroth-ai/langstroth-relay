@@ -4,6 +4,11 @@
 
 ### Added
 
+- **FCM key from an environment secret (container image).** For hosts whose
+  secrets are environment variables only, such as Fly, the image's entrypoint
+  turns a base64 key in `LANGSTROTH_RELAY_FCM_CREDENTIALS_B64` into a `0600`
+  file the relay user owns and removes the variable before the relay starts.
+  The relay binary itself still reads the key only from a file.
 - **Android push through FCM.** A relay can now push to Android builds of
   the Ligus app registered in the operator's own Firebase project, next to
   (or instead of) APNs. Turn it on with
