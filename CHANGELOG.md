@@ -1,6 +1,12 @@
 # Changelog
 
-## Unreleased
+## v0.6.0
+
+The relay side of Ligus 0.6: push to Android builds of the Ligus app
+through FCM, next to APNs, with the key read from an owner-only file (or,
+in the container image, from a base64 environment secret). Additive: `/v1`
+and `hrt1` formats for existing routes are unchanged; push tokens gain two
+columns, added in place at startup.
 
 ### Added
 
