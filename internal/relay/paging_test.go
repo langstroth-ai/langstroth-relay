@@ -130,6 +130,10 @@ func TestPG_EnvelopePagingContract(t *testing.T) {
 	runEnvelopePagingContract(t, pgStore(t))
 }
 
+func TestSQLite_EnvelopePagingContract(t *testing.T) {
+	runEnvelopePagingContract(t, sqliteTestStore(t))
+}
+
 // listPage does one GET /envelopes and decodes rows + paging headers.
 func listPage(t *testing.T, base, ws, query string) (rows []Envelope, more bool, next uint64, body []byte) {
 	t.Helper()

@@ -28,6 +28,9 @@ func setBlobTimes(t *testing.T, s Store, room, id string, created, expires int64
 			room, id, created, expires); err != nil {
 			t.Fatal(err)
 		}
+	case *sqliteStore:
+		st.sqlExec(t, `UPDATE relay_blobs SET created_at = ?3, expires_at = ?4 WHERE workspace = ?1 AND id = ?2`,
+			room, id, created, expires)
 	}
 }
 

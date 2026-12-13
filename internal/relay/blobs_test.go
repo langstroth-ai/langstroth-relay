@@ -30,6 +30,7 @@ func blobStores(t *testing.T, fn func(t *testing.T, s Store)) {
 		}
 		fn(t, pgStore(t))
 	})
+	t.Run("sqlite", func(t *testing.T) { fn(t, sqliteTestStore(t)) })
 }
 
 func seedRoom(t *testing.T, s Store, room string) {
@@ -54,6 +55,25 @@ func putTestBlob(s Store, room, uploader string, size int, q blobQuota) (BlobMet
 // checkBlobUsage proves Postgres's running totals equal the stored rows.
 func checkBlobUsage(t *testing.T, s Store) {
 	t.Helper()
+	if ss, ok := s.(*sqliteStore); ok {
+		var bad int64
+		if err := ss.r.QueryRowContext(bg, `
+WITH want AS (
+  SELECT 'r|' || workspace AS scope, sum(size) AS b, count(*) AS c FROM relay_blobs GROUP BY workspace
+  UNION ALL SELECT 'w|' || workspace || '|' || uploader, sum(size), count(*) FROM relay_blobs GROUP BY workspace, uploader
+  UNION ALL SELECT 't|' || tenant, sum(size), count(*) FROM relay_blobs WHERE tenant <> '' GROUP BY tenant
+  UNION ALL SELECT 'total', coalesce(sum(size), 0), count(*) FROM relay_blobs),
+scopes AS (SELECT scope FROM want UNION SELECT scope FROM relay_blob_usage)
+SELECT count(*) FROM scopes
+LEFT JOIN want ON want.scope = scopes.scope LEFT JOIN relay_blob_usage u ON u.scope = scopes.scope
+WHERE coalesce(want.b, 0) <> coalesce(u.bytes, 0) OR coalesce(want.c, 0) <> coalesce(u.count, 0)`).Scan(&bad); err != nil {
+			t.Fatal(err)
+		}
+		if bad != 0 {
+			t.Fatalf("%d relay_blob_usage scopes disagree with relay_blobs", bad)
+		}
+		return
+	}
 	ps, ok := s.(*postgresStore)
 	if !ok {
 		return
@@ -85,6 +105,8 @@ func expireBlob(t *testing.T, s Store, room, id string, at int64) {
 		if _, err := st.pool.Exec(bg, `UPDATE relay_blobs SET expires_at = $3 WHERE workspace = $1 AND id = $2`, room, id, at); err != nil {
 			t.Fatal(err)
 		}
+	case *sqliteStore:
+		st.sqlExec(t, `UPDATE relay_blobs SET expires_at = ?3 WHERE workspace = ?1 AND id = ?2`, room, id, at)
 	}
 }
 

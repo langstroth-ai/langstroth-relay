@@ -20,9 +20,13 @@ import (
 	"time"
 )
 
-// Built-in backups of the memory store (LANGSTROTH_RELAY_DATA_DIR).
+// Built-in backups (LANGSTROTH_RELAY_DATA_DIR). The relay serves from the
+// SQLite store, whose backups are in backup_sqlite.go; this file holds what
+// both kinds share (settings, file and directory checks, rotation, the
+// restore command) and the snapshot backups of a persisted memory store
+// (NewMemoryStoreWithPersistence), which also restore into SQLite.
 //
-// On an interval and on shutdown the relay copies its last written snapshot
+// Snapshot backups: on an interval and on shutdown the relay copies its last written snapshot
 // (relay-state.json) into a backup directory as a timestamped, gzipped file
 // (owner-only), and keeps the newest LANGSTROTH_RELAY_BACKUP_KEEP of them.
 // At startup, when relay-state.json is missing or unreadable, the newest
@@ -64,8 +68,10 @@ const (
 )
 
 // backupNameRe is the only file name a backup may have: no path separators,
-// no dots beyond the suffix, nothing a traversal could use.
-var backupNameRe = regexp.MustCompile(`^relay-backup-[0-9]{8}T[0-9]{6}Z\.json\.gz$`)
+// no dots beyond the suffix, nothing a traversal could use. A .json.gz
+// backup is a memory-store snapshot (what relays before the SQLite store
+// wrote); a .db.gz backup is a copy of the SQLite database (backup_sqlite.go).
+var backupNameRe = regexp.MustCompile(`^relay-backup-[0-9]{8}T[0-9]{6}Z\.(json|db)\.gz$`)
 
 // backupConfig is the backup settings, resolved from the environment.
 type backupConfig struct {
@@ -261,7 +267,9 @@ func listBackups(dir string) ([]backupEntry, error) {
 		if !backupNameRe.MatchString(name) || !e.Type().IsRegular() {
 			continue
 		}
-		taken, err := time.Parse(backupTimeLayout, strings.TrimSuffix(strings.TrimPrefix(name, backupFilePrefix), backupFileSuffix))
+		stamp := strings.TrimPrefix(name, backupFilePrefix)
+		stamp = strings.TrimSuffix(strings.TrimSuffix(stamp, backupFileSuffix), sqliteBackupSuffix)
+		taken, err := time.Parse(backupTimeLayout, stamp)
 		if err != nil {
 			continue
 		}
@@ -434,8 +442,11 @@ func writeFileAtomic(dir, name string, data []byte) error {
 type backupRunner struct {
 	cfg      backupConfig
 	mu       sync.Mutex
-	lastHash [sha256.Size]byte // of the newest backup's JSON; zero = unknown
+	lastHash [sha256.Size]byte // of the newest backup's contents; zero = unknown
 	now      func() time.Time
+	// db is the SQLite store to copy (backup_sqlite.go); nil backs up
+	// relay-state.json (the memory store's snapshot).
+	db *sqliteStore
 }
 
 func newBackupRunner(cfg backupConfig) *backupRunner {
@@ -454,6 +465,9 @@ const smallSnapshot = 64 << 10
 func (r *backupRunner) backupOnce() (string, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.db != nil {
+		return r.sqliteBackupOnceLocked()
+	}
 	f, err := os.Open(filepath.Join(r.cfg.dataDir, snapshotFile))
 	if errors.Is(err, fs.ErrNotExist) {
 		return "", nil // nothing flushed yet
@@ -571,13 +585,15 @@ func cleanStaleTemps(dir string, now time.Time) {
 	}
 }
 
-// newestHash is the SHA-256 of the newest usable backup's JSON, or zero.
+// newestHash is the SHA-256 of the newest usable backup's contents (of the
+// kind this runner writes), or zero.
 func (r *backupRunner) newestHash() [sha256.Size]byte {
 	list, err := listBackups(r.cfg.dir)
 	if err != nil {
 		return [sha256.Size]byte{}
 	}
 	list, _ = usable(list, r.now())
+	list = backupsOfKind(list, r.db != nil)
 	if len(list) == 0 {
 		return [sha256.Size]byte{}
 	}
@@ -851,7 +867,7 @@ func cmdRestore(args []string, w io.Writer) error {
 	case strings.ContainsAny(from, "/"+string(filepath.Separator)):
 		path, inDir = from, false
 	default:
-		return usageErrorf("--from %q is not a backup name (relay-backup-YYYYMMDDTHHMMSSZ.json.gz) or a path", from)
+		return usageErrorf("--from %q is not a backup name (relay-backup-YYYYMMDDTHHMMSSZ.db.gz or .json.gz) or a path", from)
 	}
 	if inDir {
 		if err := checkBackupDir(cfg.dir); err != nil {
@@ -859,8 +875,22 @@ func cmdRestore(args []string, w io.Writer) error {
 		}
 	}
 
-	// The relay must be stopped: it rewrites relay-state.json every 5 s and
-	// would overwrite the restore with its in-memory state on shutdown.
+	// The relay must be stopped: it holds the data dir's lock while it runs
+	// (and a memory-store relay rewrites relay-state.json every 5 s and would
+	// overwrite the restore with its in-memory state on shutdown).
+	if err := os.MkdirAll(cfg.dataDir, 0o700); err != nil {
+		return err
+	}
+	lock, err := lockDataDir(cfg.dataDir)
+	if errors.Is(err, errDataDirInUse) {
+		return &problem{Code: "running", Message: "the relay looks like it is running on " + cfg.dataDir,
+			Why: "another process holds " + filepath.Join(cfg.dataDir, dataDirLockFile),
+			Fix: "stop the relay, then rerun", exit: exitFailed}
+	}
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
 	if fi, err := os.Stat(filepath.Join(cfg.dataDir, snapshotFile)); err == nil {
 		if age := time.Since(fi.ModTime()); age < runningWindow {
 			return &problem{Code: "running", Message: "the relay looks like it is running on " + cfg.dataDir,
@@ -868,30 +898,55 @@ func cmdRestore(args []string, w io.Writer) error {
 				Fix: "stop the relay, wait 15 seconds, then rerun", exit: exitFailed}
 		}
 	}
-	raw, err := readBackup(path, restoreLimit())
-	if err != nil {
+	backupProblem := func(err error) error {
 		p := &problem{Code: "backup", Message: err.Error(), Fix: "pick another backup with --from (ls " + cfg.dir + ")", exit: exitFailed}
 		if errors.Is(err, errUnsafe) {
 			p.Code, p.Fix = "unsafe", "fix the file's owner or mode (chown to the relay's user; chmod 600), or pick another backup"
 		}
 		return p
 	}
-	aside, err := installSnapshotAside(cfg.dataDir, raw)
-	if err != nil {
-		return err
+	var (
+		target, aside, what string
+	)
+	if isSQLiteBackup(path) {
+		target = filepath.Join(cfg.dataDir, sqliteFile)
+		if aside, err = installSQLiteBackup(cfg.dataDir, path); err != nil {
+			return backupProblem(err)
+		}
+		what = path + ": a sound relay database"
+	} else {
+		// A snapshot backup: it becomes relay-state.json, which the next
+		// start imports into a fresh relay.db (the current one is moved
+		// aside, or the import would refuse to pick between them).
+		target = filepath.Join(cfg.dataDir, snapshotFile)
+		raw, err := readBackup(path, restoreLimit())
+		if err != nil {
+			return backupProblem(err)
+		}
+		dbAside, err := moveSQLiteAside(cfg.dataDir)
+		if err != nil {
+			return err
+		}
+		if aside, err = installSnapshotAside(cfg.dataDir, raw); err != nil {
+			return err
+		}
+		if aside == "" {
+			aside = dbAside
+		}
+		what = fmt.Sprintf("%s: a valid snapshot (%d bytes), imported at the next start", path, len(raw))
 	}
 	rep := checkReport{Schema: checksSchema, Tool: "langstroth-relay", Command: "restore", OK: true,
 		Next: []string{"start the relay", "langstroth-relay check --url URL"}}
 	add := func(id, title, detail string) {
 		rep.Checks = append(rep.Checks, checkResult{ID: id, Name: id, Title: title, Status: "ok", Detail: detail})
 	}
-	add("backup", "backup", fmt.Sprintf("%s: a valid snapshot (%d bytes)", path, len(raw)))
-	add("relay-stopped", "relay stopped", snapshotFile+" not written in the last 15 s")
-	moved := "there was no previous " + snapshotFile
+	add("backup", "backup", what)
+	add("relay-stopped", "relay stopped", "no process holds "+dataDirLockFile)
+	moved := "there was no previous " + filepath.Base(target)
 	if aside != "" {
-		moved = "the previous one is at " + aside
+		moved = "the previous state is at " + aside
 	}
-	add("restored", "restored", filepath.Join(cfg.dataDir, snapshotFile)+" written; "+moved)
+	add("restored", "restored", target+" written; "+moved)
 	if asJSON {
 		return json.NewEncoder(w).Encode(rep)
 	}
@@ -919,7 +974,7 @@ func backupCheck(add func(name, status, detail, fix string)) {
 		return
 	case !cfg.enabled:
 		add("backup", "warn", "built-in backups are off (LANGSTROTH_RELAY_BACKUP=off)",
-			"unset LANGSTROTH_RELAY_BACKUP, or copy relay-state.json yourself (langstroth-relay help backup)")
+			"unset LANGSTROTH_RELAY_BACKUP, or back up relay.db yourself with the relay stopped (langstroth-relay help backup)")
 		return
 	}
 	if _, err := os.Lstat(cfg.dir); err == nil {

@@ -21,10 +21,11 @@ import (
 //  2. $LANGSTROTH_RELAY_ADDR (full host:port)
 //  3. default 0.0.0.0:8443
 //
-// Storage:
-//   - $DATABASE_URL set        → shared Postgres store (HA; no data migration).
-//   - else $LANGSTROTH_RELAY_DATA_DIR → in-memory + JSON snapshot (single instance).
-//   - else                      → in-memory only (ephemeral; tests).
+// Storage (storeKindFromEnv):
+//   - $DATABASE_URL set                 → shared Postgres store (several relays, HA).
+//   - else $LANGSTROTH_RELAY_DATA_DIR   → embedded SQLite at <dir>/relay.db (one relay).
+//   - else LANGSTROTH_RELAY_STORE=memory → in-memory only (throwaway dev and test relays).
+//   - else                               → refuse to start (state would silently vanish).
 //
 // $LANGSTROTH_RELAY_FRIEND_CAP (optional) caps accepted friends per account.
 
@@ -46,14 +47,15 @@ func Serve() {
 	fatalIf(apnsWithoutTunnelError(getenv))
 	fatalIf(backupConfigError())
 	fatalIf(mailboxesConfigError())
+	fatalIf(storeConfigError())
 
-	// Built-in backups of the memory store (backup.go). Before the store
-	// loads: an unreadable snapshot is moved aside and a missing one is
-	// restored from the newest good backup.
+	// Built-in backups of the SQLite store (backup_sqlite.go). Before the
+	// store opens: a missing relay.db is restored from the newest good
+	// backup.
 	bkCfg, _ := backupConfigFromEnv()
 	var backups *backupRunner
 	if bkCfg.applies() {
-		if err := prepareDataDir(bkCfg); err != nil {
+		if err := prepareSQLiteDataDir(bkCfg); err != nil {
 			os.Exit(reportError(os.Stderr, io.Discard, err, "", false))
 		}
 		if bkCfg.enabled {
@@ -76,13 +78,21 @@ func Serve() {
 
 	srv := New(Options{Store: store, FriendCap: friendCapFromEnv()})
 
+	if backups != nil {
+		if db, ok := store.(*sqliteStore); ok {
+			backups.db = db
+		} else {
+			backups = nil
+		}
+	}
+
 	// Periodically snapshot durable state so an unexpected crash loses at most a
 	// few seconds; a graceful shutdown flushes once more below.
 	stopFlush := make(chan struct{})
 	if store.PersistenceEnabled() {
 		go flushLoop(store, stopFlush)
 	}
-	if backups != nil && store.PersistenceEnabled() {
+	if backups != nil {
 		go backups.run(stopFlush)
 	}
 
@@ -149,34 +159,82 @@ func Serve() {
 	if err := store.Flush(context.Background()); err != nil {
 		fmt.Fprintf(os.Stderr, "langstroth-relay: final flush failed: %v\n", err)
 	}
-	// Then one more backup of what was just flushed, so a planned redeploy
-	// leaves a backup of the state it stopped with.
-	if backups != nil && store.PersistenceEnabled() {
+	// Then one more backup, so a planned redeploy leaves a backup of the
+	// state it stopped with.
+	if backups != nil {
 		if _, err := backups.backupOnce(); err != nil {
 			slog.Error("shutdown backup failed", "dir", bkCfg.dir, "error", err)
 		}
 	}
 }
 
-// buildStore selects the storage backend from the environment.
+// Store kinds storeKindFromEnv selects.
+const (
+	storePostgres = "postgres"
+	storeSQLite   = "sqlite"
+	storeMemory   = "memory"
+)
+
+// storeKindFromEnv picks the backend: DATABASE_URL → Postgres, else
+// LANGSTROTH_RELAY_DATA_DIR → SQLite, else LANGSTROTH_RELAY_STORE=memory →
+// memory. Anything else is a configuration error: a relay with nowhere to
+// keep state must not start and quietly lose it on the next restart.
 //
-// The public production relay sets LANGSTROTH_RELAY_REQUIRE_DB=1 so it REFUSES to boot
-// on the ephemeral in-memory fallback: a missing/typo'd DATABASE_URL there would
-// otherwise silently serve every client from volatile memory and lose state on
-// the next machine move (P2-16). Self-hosters leave it unset and keep the
-// snapshot-store fallback.
-func buildStore(ctx context.Context) (Store, error) {
+// The public production relay sets LANGSTROTH_RELAY_REQUIRE_DB=1 so it
+// refuses to start on anything but Postgres: a missing or misspelled
+// DATABASE_URL there must not fall back to a local store.
+func storeKindFromEnv() (string, error) {
 	dsn := getenv("DATABASE_URL")
-	if envBool("LANGSTROTH_RELAY_REQUIRE_DB") && dsn == "" {
-		return nil, fmt.Errorf("LANGSTROTH_RELAY_REQUIRE_DB is set but DATABASE_URL is empty: refusing to boot on the ephemeral in-memory store")
+	dir := strings.TrimSpace(getenv("LANGSTROTH_RELAY_DATA_DIR"))
+	mode := strings.ToLower(strings.TrimSpace(getenv("LANGSTROTH_RELAY_STORE")))
+	switch mode {
+	case "", storeMemory:
+	default:
+		return "", fmt.Errorf("LANGSTROTH_RELAY_STORE=%q: the only value is memory (a throwaway relay); leave it unset to use DATABASE_URL or LANGSTROTH_RELAY_DATA_DIR", mode)
 	}
-	if dsn != "" {
-		return newPostgresStore(ctx, dsn)
+	if mode == storeMemory && (dsn != "" || dir != "") {
+		return "", fmt.Errorf("LANGSTROTH_RELAY_STORE=memory conflicts with DATABASE_URL or LANGSTROTH_RELAY_DATA_DIR: unset one (memory keeps nothing across restarts)")
 	}
-	if dir := getenv("LANGSTROTH_RELAY_DATA_DIR"); dir != "" {
-		return newMemoryStoreWithPersistence(dir), nil
+	switch {
+	case envBool("LANGSTROTH_RELAY_REQUIRE_DB") && dsn == "":
+		return "", fmt.Errorf("LANGSTROTH_RELAY_REQUIRE_DB is set but DATABASE_URL is empty: refusing to start on a local store")
+	case dsn != "":
+		return storePostgres, nil
+	case dir != "":
+		return storeSQLite, nil
+	case mode == storeMemory:
+		return storeMemory, nil
+	default:
+		return "", fmt.Errorf("no storage configured: set LANGSTROTH_RELAY_DATA_DIR (SQLite, one relay) or DATABASE_URL (Postgres); " +
+			"LANGSTROTH_RELAY_STORE=memory runs a throwaway relay that loses everything on restart")
 	}
-	return newMemoryStore(), nil
+}
+
+// storeConfigError is the startup check for the storage settings.
+func storeConfigError() error {
+	_, err := storeKindFromEnv()
+	return err
+}
+
+// buildStore opens the backend storeKindFromEnv selects.
+func buildStore(ctx context.Context) (Store, error) {
+	kind, err := storeKindFromEnv()
+	if err != nil {
+		return nil, err
+	}
+	switch kind {
+	case storePostgres:
+		return newPostgresStore(ctx, getenv("DATABASE_URL"))
+	case storeSQLite:
+		s, err := openSQLiteStore(ctx, strings.TrimSpace(getenv("LANGSTROTH_RELAY_DATA_DIR")))
+		if err != nil {
+			return nil, err // not a typed nil inside a non-nil Store
+		}
+		return s, nil
+	default:
+		slog.Warn("memory store (LANGSTROTH_RELAY_STORE=memory): everything is lost when the relay stops")
+		return newMemoryStore(), nil
+	}
 }
 
 func resolveAddr() string {

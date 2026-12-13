@@ -41,7 +41,13 @@ func pgStore(t *testing.T) *postgresStore {
 }
 
 func TestPG_EnvelopeSeqMonotonicAndCursor(t *testing.T) {
-	s := pgStore(t)
+	sqlStoreEnvelopeSeqMonotonicAndCursor(t, pgStore(t))
+}
+func TestSQLite_EnvelopeSeqMonotonicAndCursor(t *testing.T) {
+	sqlStoreEnvelopeSeqMonotonicAndCursor(t, sqliteTestStore(t))
+}
+
+func sqlStoreEnvelopeSeqMonotonicAndCursor(t *testing.T, s Store) {
 	for want := uint64(1); want <= 3; want++ {
 		got, err := s.AppendEnvelope(bg, "ws1", raw(`{"ct":"x"}`), "")
 		if err != nil || got != want {
@@ -58,8 +64,10 @@ func TestPG_EnvelopeSeqMonotonicAndCursor(t *testing.T) {
 	}
 }
 
-func TestPG_EnvelopeDedupByKey(t *testing.T) {
-	s := pgStore(t)
+func TestPG_EnvelopeDedupByKey(t *testing.T)     { sqlStoreEnvelopeDedupByKey(t, pgStore(t)) }
+func TestSQLite_EnvelopeDedupByKey(t *testing.T) { sqlStoreEnvelopeDedupByKey(t, sqliteTestStore(t)) }
+
+func sqlStoreEnvelopeDedupByKey(t *testing.T, s Store) {
 	body := raw(`{"ciphertext":"AAAA"}`)
 	key := "sha256:deadbeef"
 
@@ -108,8 +116,12 @@ func TestPG_EnvelopeDedupByKey(t *testing.T) {
 	}
 }
 
-func TestPG_AccountInboxAndDevices(t *testing.T) {
-	s := pgStore(t)
+func TestPG_AccountInboxAndDevices(t *testing.T) { sqlStoreAccountInboxAndDevices(t, pgStore(t)) }
+func TestSQLite_AccountInboxAndDevices(t *testing.T) {
+	sqlStoreAccountInboxAndDevices(t, sqliteTestStore(t))
+}
+
+func sqlStoreAccountInboxAndDevices(t *testing.T, s Store) {
 	key, _ := s.RegisterAccountDevice(bg, 42, "Octocat", "devA", strptr("nodeA"), nil, 100)
 	_, _ = s.RegisterAccountDevice(bg, 42, "octocat", "devB", nil, nil, 101)
 	if devs, _ := s.AccountDevices(bg, key); len(devs) != 2 {
@@ -137,7 +149,13 @@ func TestPG_AccountInboxAndDevices(t *testing.T) {
 }
 
 func TestPG_FriendLifecycleAndPresence(t *testing.T) {
-	s := pgStore(t)
+	sqlStoreFriendLifecycleAndPresence(t, pgStore(t))
+}
+func TestSQLite_FriendLifecycleAndPresence(t *testing.T) {
+	sqlStoreFriendLifecycleAndPresence(t, sqliteTestStore(t))
+}
+
+func sqlStoreFriendLifecycleAndPresence(t *testing.T, s Store) {
 	_, _ = s.RegisterAccountDevice(bg, 1, "alice", "d1", nil, nil, 0)
 	_, _ = s.RegisterAccountDevice(bg, 2, "bob", "d2", strptr("node-b"), nil, 0)
 	a, b := accountKey(1), accountKey(2)
@@ -189,8 +207,10 @@ func TestPG_FriendLifecycleAndPresence(t *testing.T) {
 	}
 }
 
-func TestPG_DirectoryAndKeyring(t *testing.T) {
-	s := pgStore(t)
+func TestPG_DirectoryAndKeyring(t *testing.T)     { sqlStoreDirectoryAndKeyring(t, pgStore(t)) }
+func TestSQLite_DirectoryAndKeyring(t *testing.T) { sqlStoreDirectoryAndKeyring(t, sqliteTestStore(t)) }
+
+func sqlStoreDirectoryAndKeyring(t *testing.T, s Store) {
 	_ = s.UpsertDirDevice(bg, 7, "Mona", strptr("Mona L"), "mac", "ka-mac")
 	_ = s.UpsertDirDevice(bg, 7, "mona", nil, "win", "ka-win")
 	acct, _ := s.DirAccountByHandle(bg, "@MONA")
@@ -209,8 +229,10 @@ func TestPG_DirectoryAndKeyring(t *testing.T) {
 	}
 }
 
-func TestPG_FriendCapAndExpiry(t *testing.T) {
-	s := pgStore(t)
+func TestPG_FriendCapAndExpiry(t *testing.T)     { sqlStoreFriendCapAndExpiry(t, pgStore(t)) }
+func TestSQLite_FriendCapAndExpiry(t *testing.T) { sqlStoreFriendCapAndExpiry(t, sqliteTestStore(t)) }
+
+func sqlStoreFriendCapAndExpiry(t *testing.T, s Store) {
 	a, b, c := accountKey(1), accountKey(2), accountKey(3)
 	r1, _ := s.CreateFriendRequest(bg, a, "a", b, "b", 0, capOf(1))
 	_, _ = s.AcceptFriendRequest(bg, r1.ID, b, capOf(1))
@@ -219,7 +241,7 @@ func TestPG_FriendCapAndExpiry(t *testing.T) {
 	}
 
 	// Expiry: a stale pending request drops from incoming and stops blocking.
-	s2 := pgStore(t)
+	s2 := s
 	x, y := accountKey(10), accountKey(11)
 	old, _ := s2.CreateFriendRequest(bg, x, "x", y, "y", 0, nil)
 	later := int64(requestTTLSecs + 10)
@@ -239,7 +261,16 @@ var _ = pgxpool.Pool{}
 // stored ones (no oldest-first eviction), like the memory store.
 func TestPG_KeyringCapRefuses(t *testing.T) {
 	s := pgStore(t)
-	s.maxKeyringPerWS = 2
+	sqlStoreKeyringCapRefuses(t, s, func(n, bytes int) { s.maxKeyringPerWS, s.maxKeyringBytesPerWS = n, bytes })
+}
+
+func TestSQLite_KeyringCapRefuses(t *testing.T) {
+	s := sqliteTestStore(t)
+	sqlStoreKeyringCapRefuses(t, s, func(n, bytes int) { s.maxKeyringPerWS, s.maxKeyringBytesPerWS = n, bytes })
+}
+
+func sqlStoreKeyringCapRefuses(t *testing.T, s Store, setCaps func(n, bytes int)) {
+	setCaps(2, 0)
 	for i := 0; i < 2; i++ {
 		if err := s.AppendKeyRotation(bg, "ws", raw(`{"v":`+itoa(i)+`}`)); err != nil {
 			t.Fatal(err)
@@ -252,8 +283,7 @@ func TestPG_KeyringCapRefuses(t *testing.T) {
 	if len(kr) != 2 || string(kr[0]) != `{"v":0}` {
 		t.Fatalf("stored rotations changed: %s", kr)
 	}
-	s.maxKeyringPerWS = 0
-	s.maxKeyringBytesPerWS = 20
+	setCaps(0, 20)
 	if err := s.AppendKeyRotation(bg, "ws2", raw(`{"v":"0123456789"}`)); err != nil {
 		t.Fatal(err)
 	}

@@ -66,6 +66,8 @@ func TestListResponsesBoundedMemory(t *testing.T) { checkListCap(t, newMemorySto
 
 func TestPG_ListResponsesBounded(t *testing.T) { checkListCap(t, pgStore(t)) }
 
+func TestSQLite_ListResponsesBounded(t *testing.T) { checkListCap(t, sqliteTestStore(t)) }
+
 // Small rows are never dropped under the default cap.
 
 // Small rows are never dropped under the default cap.

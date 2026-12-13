@@ -137,9 +137,13 @@ func TestPG_ContactStore(t *testing.T) {
 	contactStoreConformance(t, s)
 }
 
-// Over HTTP on Postgres: records and blobs come back byte for byte.
-func TestPG_ContactRoutesByteExact(t *testing.T) {
-	s := pgStore(t)
+func TestSQLite_ContactStore(t *testing.T) { contactStoreConformance(t, sqliteTestStore(t)) }
+
+// Over HTTP on Postgres and SQLite: records and blobs come back byte for byte.
+func TestPG_ContactRoutesByteExact(t *testing.T)     { contactRoutesByteExact(t, pgStore(t)) }
+func TestSQLite_ContactRoutesByteExact(t *testing.T) { contactRoutesByteExact(t, sqliteTestStore(t)) }
+
+func contactRoutesByteExact(t *testing.T, s Store) {
 	ts := contactTestServer(t, Options{Store: s})
 	cid, key := newCID(), newWriteKey()
 	u := ts.URL + "/v1/contacts/" + cid
@@ -220,6 +224,10 @@ func TestContactSeqMonotonicMemory(t *testing.T) {
 
 func TestPG_ContactSeqMonotonic(t *testing.T) { contactSeqMonotonicConformance(t, pgStore(t)) }
 
+func TestSQLite_ContactSeqMonotonic(t *testing.T) {
+	contactSeqMonotonicConformance(t, sqliteTestStore(t))
+}
+
 // contactReclaimHoldConformance: after a record expires, its cid stays
 // reserved for the old write key for ContactLimits.ReclaimHold. Anyone who
 // learned the cid (co-members, invitees, a forwarded link) could otherwise
@@ -283,6 +291,10 @@ func contactReclaimHoldConformance(t *testing.T, cs ContactStore) {
 func TestContactReclaimHoldMemory(t *testing.T) { contactReclaimHoldConformance(t, newMemoryStore()) }
 
 func TestPG_ContactReclaimHold(t *testing.T) { contactReclaimHoldConformance(t, pgStore(t)) }
+
+func TestSQLite_ContactReclaimHold(t *testing.T) {
+	contactReclaimHoldConformance(t, sqliteTestStore(t))
+}
 
 // contactDropEvictionConformance (R6): a full box evicts drops already served
 // to the owner first, then the heaviest sender's; an unread invite from a
@@ -368,6 +380,10 @@ func contactDropEvictionConformance(t *testing.T, cs ContactStore) {
 
 func TestContactDropEvictionMemory(t *testing.T) {
 	contactDropEvictionConformance(t, newMemoryStore())
+}
+
+func TestSQLite_ContactDropEviction(t *testing.T) {
+	contactDropEvictionConformance(t, sqliteTestStore(t))
 }
 
 func TestPG_ContactDropEviction(t *testing.T) {

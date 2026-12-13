@@ -24,6 +24,7 @@ func roomStores(t *testing.T, fn func(t *testing.T, s Store)) {
 		}
 		fn(t, pgStore(t))
 	})
+	t.Run("sqlite", func(t *testing.T) { fn(t, sqliteTestStore(t)) })
 }
 
 func qctx(q writeQuota) context.Context { return withQuota(context.Background(), &q) }
@@ -191,6 +192,9 @@ func setIdle(t *testing.T, s Store, room string, at int64) {
 		if _, err := st.pool.Exec(bg, `UPDATE relay_envelopes SET created_at = $2 WHERE workspace = $1`, room, at); err != nil {
 			t.Fatal(err)
 		}
+	case *sqliteStore:
+		st.sqlExec(t, `UPDATE relay_rooms SET last_write = ?2 WHERE workspace = ?1`, room, at)
+		st.sqlExec(t, `UPDATE relay_envelopes SET created_at = ?2 WHERE workspace = ?1`, room, at)
 	}
 }
 

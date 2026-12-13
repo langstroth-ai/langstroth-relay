@@ -560,6 +560,12 @@ func TestBlobUsageConsistentUnderChurn(t *testing.T) {
 				t.Fatalf("negative usage rows: %d %v", neg, err)
 			}
 		}
+		if ss, ok := s.(*sqliteStore); ok {
+			var neg int64
+			if err := ss.r.QueryRowContext(bg, `SELECT count(*) FROM relay_blob_usage WHERE bytes < 0 OR count < 0`).Scan(&neg); err != nil || neg != 0 {
+				t.Fatalf("negative usage rows: %d %v", neg, err)
+			}
+		}
 		if ms, ok := s.(*memoryStore); ok {
 			ms.mu.RLock()
 			defer ms.mu.RUnlock()

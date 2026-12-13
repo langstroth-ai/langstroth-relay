@@ -15,8 +15,10 @@ import (
 // job. Ephemeral state (pairing codes, candidate/presence blobs) is rebuilt and
 // intentionally not persisted here — only the social graph + message history are.
 //
-// Enable by pointing LANGSTROTH_RELAY_DATA_DIR at a writable directory; unset ⇒
-// in-memory only.
+// The relay binary no longer serves from it: LANGSTROTH_RELAY_DATA_DIR selects
+// the SQLite store, which imports a snapshot found there once
+// (store_sqlite_import.go). NewMemoryStoreWithPersistence keeps it available
+// to downstream builds.
 
 const snapshotFile = "relay-state.json"
 
