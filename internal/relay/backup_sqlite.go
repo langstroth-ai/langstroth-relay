@@ -63,6 +63,18 @@ func (r *backupRunner) sqliteBackupOnceLocked() (string, error) {
 	if err := ensureBackupDir(r.cfg.dir); err != nil {
 		return "", err
 	}
+	size, err := r.db.usedBytes(ctx)
+	if err != nil {
+		return "", err
+	}
+	// A backup needs room for the uncompressed copy and the .db.gz next to
+	// it, plus headroom so it never takes the space the store's own writes
+	// need: a full volume fails pushes (and the next backups) instead.
+	if free, ok := backupDiskFree(r.cfg.dir); ok && free < 2*uint64(size)+backupHeadroom {
+		return "", fmt.Errorf("not enough free space in %s for a backup: %d bytes free, a backup of this %d-byte database needs about %d "+
+			"(grow the volume, lower LANGSTROTH_RELAY_BACKUP_KEEP or LANGSTROTH_RELAY_MAX_STORE_BYTES, or set LANGSTROTH_RELAY_BACKUP_DIR to another volume)",
+			r.cfg.dir, free, size, 2*uint64(size)+backupHeadroom)
+	}
 	name := sqliteBackupName(r.now())
 	tmp, err := r.db.copyTo(ctx, r.cfg.dir, name)
 	if err != nil {
@@ -74,6 +86,13 @@ func (r *backupRunner) sqliteBackupOnceLocked() (string, error) {
 		return "", err
 	}
 	defer f.Close()
+	// A backup larger than a restore accepts would only look usable.
+	if fi, err := f.Stat(); err != nil {
+		return "", err
+	} else if limit := restoreLimit(); fi.Size() > limit {
+		return "", fmt.Errorf("the database copy is %d bytes, more than a restore accepts (%d); no backup written "+
+			"(set LANGSTROTH_RELAY_MAX_STORE_BYTES: a restore accepts four times it plus 256 MiB)", fi.Size(), limit)
+	}
 	h := sha256.New()
 	if _, err := io.Copy(h, f); err != nil {
 		return "", err
@@ -100,6 +119,23 @@ func (r *backupRunner) sqliteBackupOnceLocked() (string, error) {
 	cleanStaleTemps(r.cfg.dir, r.now())
 	slog.Info("backup written", "dir", r.cfg.dir, "name", name, "bytes", n)
 	return name, nil
+}
+
+// backupHeadroom is the free space a backup leaves for the store's writes.
+const backupHeadroom = 32 << 20
+
+// backupDiskFree measures free space for backups (a variable so tests can
+// fake a full volume).
+var backupDiskFree = diskFree
+
+// usedBytes is the size of the database's used pages, about what VACUUM
+// INTO writes.
+func (s *sqliteStore) usedBytes(ctx context.Context) (int64, error) {
+	var pages, free, size int64
+	if err := s.r.QueryRowContext(ctx, `SELECT page_count, freelist_count, page_size FROM pragma_page_count(), pragma_freelist_count(), pragma_page_size()`).Scan(&pages, &free, &size); err != nil {
+		return 0, err
+	}
+	return (pages - free) * size, nil
 }
 
 // copyTo writes a consistent copy of the database into a new temp file in
@@ -228,12 +264,12 @@ func installSQLiteBackup(dataDir, path string) (string, error) {
 		return "", err
 	}
 	defer os.Remove(tmp) // no-op after the rename
-	aside, err := moveSQLiteAside(dataDir)
+	aside, undo, err := moveSQLiteAside(dataDir)
 	if err != nil {
 		return "", err
 	}
 	if err := os.Rename(tmp, filepath.Join(dataDir, sqliteFile)); err != nil {
-		return "", err
+		return "", undoAside(err, undo, aside)
 	}
 	syncDir(dataDir)
 	return aside, nil
@@ -241,10 +277,29 @@ func installSQLiteBackup(dataDir, path string) (string, error) {
 
 // moveSQLiteAside renames relay.db and its -wal and -shm files to
 // <name>.before-restore-<time> (a stale WAL must never be replayed into
-// another database) and returns relay.db's new name ("" when there was none).
-func moveSQLiteAside(dataDir string) (string, error) {
+// another database) and returns relay.db's new name ("" when there was none)
+// and an undo that moves them back. A rename that fails midway puts back
+// the files already moved.
+func moveSQLiteAside(dataDir string) (string, func() error, error) {
 	stamp := ".before-restore-" + time.Now().UTC().Format(backupTimeLayout)
 	aside := ""
+	var moved [][2]string
+	undo := func() error {
+		var errs []error
+		for i := len(moved) - 1; i >= 0; i-- {
+			if err := os.Rename(moved[i][1], moved[i][0]); err != nil {
+				errs = append(errs, err)
+			}
+		}
+		moved = nil
+		return errors.Join(errs...)
+	}
+	fail := func(err error) (string, func() error, error) {
+		if uerr := undo(); uerr != nil {
+			return "", nil, fmt.Errorf("%w; moving the database back also failed (%v): its files are named *%s in %s", err, uerr, stamp, dataDir)
+		}
+		return "", nil, err
+	}
 	for _, suffix := range []string{"", "-wal", "-shm"} {
 		p := filepath.Join(dataDir, sqliteFile+suffix)
 		fi, err := os.Lstat(p)
@@ -252,19 +307,29 @@ func moveSQLiteAside(dataDir string) (string, error) {
 			continue
 		}
 		if err != nil {
-			return "", err
+			return fail(err)
 		}
 		if !fi.Mode().IsRegular() {
-			return "", fmt.Errorf("%w: %s is not a regular file", errUnsafe, p)
+			return fail(fmt.Errorf("%w: %s is not a regular file", errUnsafe, p))
 		}
 		if err := os.Rename(p, p+stamp); err != nil {
-			return "", err
+			return fail(err)
 		}
+		moved = append(moved, [2]string{p, p + stamp})
 		if suffix == "" {
 			aside = p + stamp
 		}
 	}
-	return aside, nil
+	return aside, undo, nil
+}
+
+// undoAside runs an undo from moveSQLiteAside after a later step failed,
+// returning err, extended with where the database is if it stayed aside.
+func undoAside(err error, undo func() error, aside string) error {
+	if uerr := undo(); uerr != nil {
+		return fmt.Errorf("%w; moving the database back also failed (%v): it is at %s", err, uerr, aside)
+	}
+	return err
 }
 
 // unpackSQLiteBackup decompresses a .db.gz backup (at most limit bytes) to a

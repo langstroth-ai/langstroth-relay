@@ -1482,17 +1482,22 @@ func (s *sqliteStore) RevokeToken(ctx context.Context, tokenID string, now int64
 	})
 }
 
+// tokenStampInterval is how stale (seconds) a token's last-used time may
+// get before ResolveToken writes it again.
+const tokenStampInterval = 60
+
 func (s *sqliteStore) ResolveToken(ctx context.Context, tokenHash string, now int64) (*TokenClaims, bool, error) {
 	var (
 		userID   string
 		login    string
 		disabled bool
 		revoked  *int64
+		lastUsed int64
 	)
 	err := s.r.QueryRowContext(ctx,
-		`SELECT t.user_id, u.login, u.disabled, t.revoked_at
+		`SELECT t.user_id, u.login, u.disabled, t.revoked_at, t.last_used
 		   FROM relay_tokens t JOIN relay_users u ON u.id = t.user_id
-		  WHERE t.token_hash = ?1`, tokenHash).Scan(&userID, &login, &disabled, &revoked)
+		  WHERE t.token_hash = ?1`, tokenHash).Scan(&userID, &login, &disabled, &revoked, &lastUsed)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, false, nil
 	}
@@ -1502,10 +1507,14 @@ func (s *sqliteStore) ResolveToken(ctx context.Context, tokenHash string, now in
 	if disabled || revoked != nil {
 		return nil, false, nil
 	}
-	// Last-used is best effort: a failed stamp never fails the request.
-	if _, err := s.w.ExecContext(ctx,
-		`UPDATE relay_tokens SET last_used = ?2 WHERE token_hash = ?1`, tokenHash, now); err != nil {
-		slog.Debug("token last-used stamp failed", "error", err)
+	// Last-used is best effort: a failed stamp never fails the request. It
+	// is stamped at most once per tokenStampInterval, so an authenticated
+	// read doesn't queue behind the single writer (and fsync) every time.
+	if now-lastUsed >= tokenStampInterval {
+		if _, err := s.w.ExecContext(ctx,
+			`UPDATE relay_tokens SET last_used = ?2 WHERE token_hash = ?1 AND last_used < ?2`, tokenHash, now); err != nil {
+			slog.Debug("token last-used stamp failed", "error", err)
+		}
 	}
 	sub := login
 	if sub == "" {

@@ -23,7 +23,7 @@ usage).
 | Goal | Run | Database | Human input needed |
 |---|---|---|---|
 | Try it / one person, one machine | `deploy/agent/local.sh` (binary) | memory + snapshot in a data dir | none (loopback only) |
-| Try it on a laptop cluster (kind, k3d, OrbStack) | scenario `eval-memory` | memory + snapshot on a PVC | none |
+| Try it on a laptop cluster (kind, k3d, OrbStack) | scenario `eval-memory` | SQLite on a PVC | none |
 | Small team on Kubernetes, no managed Postgres | scenario `team-bundled` | chart's single hardened Postgres pod | exposure (ingress, DNS, TLS) |
 | Team with a managed/existing Postgres | scenario `team-external` | external, `sslmode=verify-full` | DSN file, database CIDRs, exposure |
 | Production-shaped, HA database | scenario `team-cnpg` | CloudNativePG, 3 instances, backups | operator install, backup bucket + credentials, exposure |

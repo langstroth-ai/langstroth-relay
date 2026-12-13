@@ -518,3 +518,55 @@ func TestChartBlobs(t *testing.T) {
 		t.Fatalf("no body-size override with blobs off:\n%s", ing)
 	}
 }
+
+// With SQLite on a PVC the volume holds relay.db and every backup (each a
+// full copy, attachments included, first written uncompressed). The
+// defaults fit, and a claim too small for (keep + 2) x the store cap is
+// refused instead of filling up in production.
+func TestChartSQLitePersistenceSizing(t *testing.T) {
+	out := renderChart(t, "--set", "persistence.enabled=true")
+	for _, want := range []string{`LANGSTROTH_RELAY_BACKUP_KEEP: "6"`, "storage: 2Gi", `LANGSTROTH_RELAY_MAX_STORE_BYTES: "100000000"`} {
+		if !strings.Contains(out, want) {
+			t.Errorf("persistence defaults: missing %s", want)
+		}
+	}
+	if strings.Contains(renderChart(t), "LANGSTROTH_RELAY_BACKUP_KEEP") {
+		t.Error("memory store (no PVC) must not render a backup setting")
+	}
+	for _, sets := range [][]string{
+		{"persistence.size=256Mi"},
+		{"persistence.size=2Gi", "persistence.backupKeep=24"},
+		{"persistence.size=2Gi", "config.env.LANGSTROTH_RELAY_BACKUP_KEEP=24"},
+	} {
+		args := []string{"--set", "persistence.enabled=true"}
+		for _, s := range sets {
+			args = append(args, "--set-string", s)
+		}
+		if msg := renderChartErr(t, args...); !strings.Contains(msg, "can't hold the SQLite store and its backups") {
+			t.Errorf("%v must be refused, got %q", sets, msg)
+		}
+	}
+	for _, sets := range [][]string{
+		{"persistence.size=256Mi", "memoryStore.maxBytes=25000000"},
+		{"persistence.size=256Mi", "memoryStore.maxBytes=0"},
+		{"persistence.size=256Mi", "config.env.LANGSTROTH_RELAY_BACKUP=off", "memoryStore.maxBytes=100000000"},
+		{"persistence.size=1Ti"},
+	} {
+		args := []string{"--set", "persistence.enabled=true"}
+		for _, s := range sets {
+			flag := "--set-string"
+			if strings.HasPrefix(s, "memoryStore.") {
+				flag = "--set"
+			}
+			args = append(args, flag, s)
+		}
+		if msg := renderChartErr(t, args...); msg != "" {
+			t.Errorf("%v must render: %s", sets, msg)
+		}
+	}
+	// One BACKUP_KEEP key only, the operator's.
+	out = renderChart(t, "--set", "persistence.enabled=true", "--set", "persistence.size=4Gi", "--set-string", "config.env.LANGSTROTH_RELAY_BACKUP_KEEP=24")
+	if n := strings.Count(out, "LANGSTROTH_RELAY_BACKUP_KEEP:"); n != 1 || !strings.Contains(out, `LANGSTROTH_RELAY_BACKUP_KEEP: "24"`) {
+		t.Errorf("config.env BACKUP_KEEP: %d keys rendered", n)
+	}
+}

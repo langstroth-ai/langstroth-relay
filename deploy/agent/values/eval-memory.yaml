@@ -5,4 +5,4 @@
 topology: single
 persistence:
   enabled: true
-  size: 256Mi
+  size: 1Gi   # relay.db plus backups: about (backupKeep + 2) x memoryStore.maxBytes

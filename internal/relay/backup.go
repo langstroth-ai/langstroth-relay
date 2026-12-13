@@ -103,7 +103,9 @@ func onOffSetting(name string, def bool) (bool, error) {
 func backupConfigFromEnv() (backupConfig, error) {
 	observeDefault("LANGSTROTH_RELAY_BACKUP_KEEP", defaultBackupKeep)
 	c := backupConfig{interval: defaultBackupInterval, keep: defaultBackupKeep}
-	c.dataDir = getenv("LANGSTROTH_RELAY_DATA_DIR")
+	// Trimmed like the store's own read (serve.go), so backups and
+	// restore-on-boot look at the directory the store opens.
+	c.dataDir = strings.TrimSpace(getenv("LANGSTROTH_RELAY_DATA_DIR"))
 	var err error
 	if c.enabled, err = onOffSetting("LANGSTROTH_RELAY_BACKUP", true); err != nil {
 		return c, err
@@ -785,7 +787,15 @@ func installSnapshotAside(dataDir string, raw []byte) (string, error) {
 			return "", err
 		}
 	}
-	return aside, writeFileAtomic(dataDir, snapshotFile, raw)
+	if err := writeFileAtomic(dataDir, snapshotFile, raw); err != nil {
+		if aside != "" {
+			if rerr := os.Rename(aside, path); rerr != nil {
+				return "", fmt.Errorf("%w; moving %s back also failed (%v): it is at %s", err, snapshotFile, rerr, aside)
+			}
+		}
+		return "", err
+	}
+	return aside, nil
 }
 
 // ── The restore command ──────────────────────────────────────────────────────
@@ -923,12 +933,14 @@ func cmdRestore(args []string, w io.Writer) error {
 		if err != nil {
 			return backupProblem(err)
 		}
-		dbAside, err := moveSQLiteAside(cfg.dataDir)
+		dbAside, undo, err := moveSQLiteAside(cfg.dataDir)
 		if err != nil {
 			return err
 		}
 		if aside, err = installSnapshotAside(cfg.dataDir, raw); err != nil {
-			return err
+			// Put relay.db back: a data dir with neither file would start
+			// empty, or restore a backup the operator didn't pick.
+			return undoAside(err, undo, dbAside)
 		}
 		if aside == "" {
 			aside = dbAside

@@ -134,6 +134,7 @@ empty. The shape is what the langstroth-postgres library expects.
 {{- if and .Values.persistence.enabled (include "langstroth-relay.hasDatabase" .) -}}
 {{- fail "persistence is the SQLite data directory; it is not used with a database" -}}
 {{- end -}}
+{{- include "langstroth-relay.validatePersistenceSize" . -}}
 {{- if and .Values.tunnel.apns.existingSecret (eq .Values.tunnel.apns.existingSecret .Values.config.existingSecret) -}}
 {{- fail "tunnel.apns.existingSecret must not be config.existingSecret: that Secret is loaded into every pod, relay-sync included. Put the APNs key in a Secret of its own." -}}
 {{- end -}}
@@ -443,4 +444,40 @@ podAnnotations). Args: dict root withApns.
 {{- $_ := set $data $n (dig "data" (dict) $s) -}}
 {{- end -}}
 {{- toJson $data | sha256sum -}}
+{{- end -}}
+
+{{/*
+A Kubernetes quantity (256Mi, 2Gi, 500M, 1000000) in bytes, or "" when it
+isn't a plain integer with a binary or decimal suffix.
+*/}}
+{{- define "langstroth-relay.quantityBytes" -}}
+{{- $q := toString . -}}
+{{- $m := regexFindAll "^([0-9]+)(Ki|Mi|Gi|Ti|k|M|G|T)?$" $q 1 -}}
+{{- if $m -}}
+{{- $num := regexFind "^[0-9]+" $q -}}
+{{- $suffix := trimPrefix $num $q -}}
+{{- $mult := get (dict "" 1 "k" 1000 "M" 1000000 "G" 1000000000 "T" 1000000000000 "Ki" 1024 "Mi" 1048576 "Gi" 1073741824 "Ti" 1099511627776) $suffix -}}
+{{- mul (int64 $num) (int64 $mult) -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+With SQLite on the PVC, the claim must hold the database, its WAL and the
+backups: about (keep + 2) x LANGSTROTH_RELAY_MAX_STORE_BYTES. A full volume
+fails every write (507s and 500s on push) and every later backup.
+*/}}
+{{- define "langstroth-relay.validatePersistenceSize" -}}
+{{- if and .Values.persistence.enabled (not (include "langstroth-relay.hasDatabase" .)) .Values.memoryStore.maxBytes -}}
+{{- $size := include "langstroth-relay.quantityBytes" .Values.persistence.size -}}
+{{- if $size -}}
+{{- $keep := 24 -}}
+{{- if not (kindIs "invalid" .Values.persistence.backupKeep) -}}{{- $keep = int64 .Values.persistence.backupKeep -}}{{- end -}}
+{{- if hasKey .Values.config.env "LANGSTROTH_RELAY_BACKUP_KEEP" -}}{{- $keep = int64 (get .Values.config.env "LANGSTROTH_RELAY_BACKUP_KEEP") -}}{{- end -}}
+{{- if has (lower (toString (get .Values.config.env "LANGSTROTH_RELAY_BACKUP"))) (list "0" "false" "no" "off") -}}{{- $keep = 0 -}}{{- end -}}
+{{- $need := mul (add $keep 2) (int64 .Values.memoryStore.maxBytes) -}}
+{{- if lt (int64 $size) (int64 $need) -}}
+{{- fail (printf "persistence.size %s (%s bytes) can't hold the SQLite store and its backups: it needs about (backups kept %d + 2) x memoryStore.maxBytes %d = %d bytes. Raise persistence.size, or lower persistence.backupKeep or memoryStore.maxBytes" (toString .Values.persistence.size) $size $keep (int64 .Values.memoryStore.maxBytes) $need) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
 {{- end -}}

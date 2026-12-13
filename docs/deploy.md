@@ -183,7 +183,12 @@ refuse with `507` and never evict; rates answer `429` with `Retry-After`.
   (WAL, `synchronous=FULL`). One relay process per directory: a second one
   refuses to start (`relay.lock`). Bound it with
   `LANGSTROTH_RELAY_MAX_STORE_BYTES` (room plus attachment bytes). Keep the
-  directory on a local disk, not NFS or another network filesystem.
+  directory on a local disk, not NFS or another network filesystem. Backups
+  are full copies, attachments included, and each is first written
+  uncompressed: give the volume about (`LANGSTROTH_RELAY_BACKUP_KEEP` + 2) x
+  `LANGSTROTH_RELAY_MAX_STORE_BYTES` (the chart defaults to 6 backups on a
+  2Gi claim for its 100 MB cap). A backup that wouldn't fit in the free space
+  is skipped and logged rather than written.
 - **Upgrading from the snapshot store:** a relay that finds an older
   `relay-state.json` (and `blobs/`) next to an empty `relay.db` imports it
   once at startup and renames them to `relay-state.json.imported` and
@@ -241,5 +246,24 @@ membership and contact state.
    Expect a few seconds without sync; clients reconnect by themselves.
 4. Check `GET /v1/health`.
 
-Migrations are additive, so you can roll back one release by pinning the
-previous version again.
+With Postgres, migrations are additive, so you can roll back one release by
+pinning the previous version again.
+
+The release that moved the data directory from `relay-state.json` to
+SQLite (`relay.db`) is the exception: the previous release can't read
+`relay.db` or the `.db.gz` backups. Pinning it again on its own is unsafe. It
+finds no `relay-state.json`, restores the newest pre-upgrade `.json.gz`
+backup (bringing back revoked tokens and removed members), or, with no such
+backup, starts empty with every roster unclaimed. To roll back across it
+anyway:
+
+1. Stop the relay.
+2. In the data directory, move `relay.db`, `relay.db-wal` and `relay.db-shm`
+   aside, and rename `relay-state.json.imported` back to `relay-state.json`
+   and `blobs.imported` back to `blobs`.
+3. Pin the previous version and start it.
+
+Everything written since the upgrade is lost, including revocations and
+removed members: repeat them. A relay that started on SQLite with no
+imported snapshot has nothing the previous release can read; don't roll it
+back.

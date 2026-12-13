@@ -291,8 +291,8 @@ requireDatabase: null
 # No database: cap on stored workspace bytes (LANGSTROTH_RELAY_MAX_STORE_BYTES).
 # In memory: bytes held in the heap, so writes past it get 507 instead of the
 # pod being OOM-killed; keep it well under singlePod.resources.limits.memory.
-# SQLite (persistence.enabled): room plus attachment bytes; keep it under
-# persistence.size, leaving room for backups/. 0 = unbounded.
+# SQLite (persistence.enabled): room plus attachment bytes; persistence.size
+# must hold about (persistence.backupKeep + 2) times it. 0 = unbounded.
 memoryStore:
   maxBytes: 100000000
 
@@ -389,7 +389,15 @@ githubRoutes: false
 # once at the first start. Postgres (database.mode) to share state.
 persistence:
   enabled: false
-  size: 256Mi
+  # The volume holds relay.db (attachments included), its WAL and backups/.
+  # Each backup is a full compressed copy (attachment ciphertext barely
+  # compresses) and is first written uncompressed, so size it at about
+  # (backupKeep + 2) x memoryStore.maxBytes; the chart refuses less. Growing
+  # an existing claim needs a StorageClass with allowVolumeExpansion.
+  size: 2Gi
+  # Backups kept in backups/ (LANGSTROTH_RELAY_BACKUP_KEEP; a relay outside
+  # the chart keeps 24). config.env.LANGSTROTH_RELAY_BACKUP_KEEP wins.
+  backupKeep: 6
   storageClass: ""
   mountPath: /data
 

@@ -309,6 +309,18 @@ func (s *sqliteStore) AckContactDrops(ctx context.Context, cid, keyHash string, 
 	return n, nil
 }
 
+// sqlitePruneContactSeqsSQL deletes the "cdrop:<cid>" seq counters of
+// contact records that are gone. The range on scope searches relay_seq's
+// primary key, and comparing the bare cid lets SQLite probe relay_contacts'
+// primary key once per seq row; a correlated subquery joining on
+// 'cdrop:' || cid can use neither, which makes the statement quadratic in
+// the number of contacts (it runs inside the single write transaction).
+// ';' is the character after ':', so the range is exactly the "cdrop:"
+// prefix under the default BINARY collation.
+const sqlitePruneContactSeqsSQL = `
+DELETE FROM relay_seq WHERE scope >= 'cdrop:' AND scope < 'cdrop;'
+  AND substr(scope, 7) NOT IN (SELECT cid FROM relay_contacts WHERE cid IS NOT NULL)`
+
 func (s *sqliteStore) PruneContacts(ctx context.Context, now int64, dropMaxAge, reclaimHold time.Duration) (int64, error) {
 	var n int64
 	err := s.writeTx(ctx, func(tx *sql.Tx) error {
@@ -328,9 +340,7 @@ func (s *sqliteStore) PruneContacts(ctx context.Context, now int64, dropMaxAge, 
 		}
 		n += rowsAffected(res)
 		// Seq counters of records that are gone.
-		if _, err := tx.ExecContext(ctx, `
-DELETE FROM relay_seq WHERE scope LIKE 'cdrop:%'
-  AND NOT EXISTS (SELECT 1 FROM relay_contacts c WHERE 'cdrop:' || c.cid = relay_seq.scope)`); err != nil {
+		if _, err := tx.ExecContext(ctx, sqlitePruneContactSeqsSQL); err != nil {
 			return err
 		}
 		if dropMaxAge > 0 {

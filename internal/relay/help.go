@@ -620,7 +620,13 @@ SQLite store (LANGSTROTH_RELAY_DATA_DIR): built-in backups (on by default)
   Upgrading from the memory store: a relay-state.json in the data directory
   is imported into an empty relay.db at the first start, then renamed to
   relay-state.json.imported (and blobs/ to blobs.imported); keep them until
-  you no longer want to roll back. Backups taken before the upgrade
+  you no longer want to roll back. The previous release can't read relay.db
+  or .db.gz backups: to roll back, stop the relay, move relay.db (and its
+  -wal and -shm files) aside, rename the .imported files back, then start
+  the previous release. Everything written since the upgrade is lost,
+  including revocations; never pin the previous release without these
+  steps (it would restore an old .json.gz backup or start empty). Backups
+  taken before the upgrade
   (relay-backup-<time>.json.gz) still restore: they are imported the same
   way. A relay-state.json next to a relay.db that already holds data stops
   the relay; the message says which to move aside.

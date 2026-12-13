@@ -1,5 +1,31 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- **The data directory is an embedded SQLite database.**
+  `LANGSTROTH_RELAY_DATA_DIR` now selects `relay.db` (attachments included);
+  a `relay-state.json` snapshot found there is imported once at startup and
+  renamed to `relay-state.json.imported`, and backups are `.db.gz`. The
+  memory store runs only with `LANGSTROTH_RELAY_STORE=memory`. Postgres
+  relays are unchanged.
+- **Chart: SQLite on the PVC.** `persistence.enabled` now keeps `relay.db`
+  and its backups on the claim. `persistence.size` defaults to `2Gi` (was
+  `256Mi`) and `persistence.backupKeep` (new, `6`) sets how many backups
+  stay; the chart refuses a claim smaller than about (`backupKeep` + 2) x
+  `memoryStore.maxBytes`. Growing an existing claim needs a StorageClass
+  with `allowVolumeExpansion`, or pin the old size and lower
+  `memoryStore.maxBytes`.
+- **Rollback (data-directory relays):** the previous release can't read
+  `relay.db` or `.db.gz` backups, so don't just pin it again: it would
+  restore the newest pre-upgrade `.json.gz` backup or start empty. Stop the
+  relay, move `relay.db` and its `-wal` and `-shm` files aside, rename
+  `relay-state.json.imported` back to `relay-state.json` (and
+  `blobs.imported` to `blobs`), then start the previous release; everything
+  written since the upgrade is lost, including revocations. Postgres relays
+  roll back by pinning the previous version, as before.
+
 ## v0.6.0
 
 The relay side of Ligus 0.6: push to Android builds of the Ligus app

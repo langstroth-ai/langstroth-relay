@@ -15,6 +15,9 @@ data:
   {{- if and (not (include "langstroth-relay.hasDatabase" .)) .Values.memoryStore.maxBytes }}
   LANGSTROTH_RELAY_MAX_STORE_BYTES: {{ .Values.memoryStore.maxBytes | int64 | quote }}
   {{- end }}
+  {{- if and .Values.persistence.enabled (not (include "langstroth-relay.hasDatabase" .)) (not (hasKey .Values.config.env "LANGSTROTH_RELAY_BACKUP_KEEP")) (not (kindIs "invalid" .Values.persistence.backupKeep)) }}
+  LANGSTROTH_RELAY_BACKUP_KEEP: {{ .Values.persistence.backupKeep | int64 | quote }}
+  {{- end }}
   {{- if not (or (include "langstroth-relay.hasDatabase" .) .Values.persistence.enabled) }}
   {{- /* No database and no PVC: say so, or the relay refuses to start without storage. */}}
   LANGSTROTH_RELAY_STORE: "memory"
