@@ -104,7 +104,9 @@ func (m *metrics) observe(next http.Handler) http.Handler {
 // they win over shorter prefixes.
 var routeTemplates = [][]string{
 	{"v1", "health"},
+	{"v1", "capabilities"},
 	{"v1", "workspaces", "{}", "envelopes"},
+	{"v1", "workspaces", "{}", "envelopes:batch"},
 	{"v1", "workspaces", "{}", "events"},
 	{"v1", "workspaces", "{}", "candidates"},
 	{"v1", "workspaces", "{}", "presence"},

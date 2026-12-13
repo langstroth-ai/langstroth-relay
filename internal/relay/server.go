@@ -339,6 +339,9 @@ func (s *Server) Handler() http.Handler {
 
 	mux.HandleFunc("POST /v1/workspaces/{id}/envelopes", s.scoped(s.postEnvelope))
 	mux.HandleFunc("GET /v1/workspaces/{id}/envelopes", s.scoped(s.listEnvelopes))
+	if _, ok := s.store.(EnvelopeBatchStore); ok {
+		mux.HandleFunc("POST /v1/workspaces/{id}/envelopes:batch", s.scoped(s.postEnvelopeBatch))
+	}
 	mux.HandleFunc("GET /v1/workspaces/{id}/events", s.scoped(s.streamEvents))
 	mux.HandleFunc("POST /v1/workspaces/{id}/candidates", s.scoped(s.publishCandidates))
 	mux.HandleFunc("GET /v1/workspaces/{id}/candidates", s.scoped(s.listCandidates))
@@ -629,7 +632,7 @@ func (s *Server) postEnvelope(w http.ResponseWriter, r *http.Request) {
 	// history (P1-6). Content-blind — keyed on the token subject or client
 	// IP, never the body.
 	id := r.PathValue("id")
-	if rateRefused(w, s.wsWriterLimit, id+"|"+writerTag(r.Context(), clientKey(r)), refRoomWriterRate, "workspace write quota exceeded") {
+	if s.writerQuotaRefused(w, r, id, 1) {
 		return
 	}
 	var body json.RawMessage
@@ -663,15 +666,30 @@ func (s *Server) postEnvelope(w http.ResponseWriter, r *http.Request) {
 //
 // The result is opaque to the store — a hash or an id, never event content.
 func dedupKeyFor(r *http.Request, body json.RawMessage) string {
-	k := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
-	if k == "" {
-		k = strings.TrimSpace(r.Header.Get("X-Hive-Event-Id"))
+	k := r.Header.Get("Idempotency-Key")
+	if strings.TrimSpace(k) == "" {
+		k = r.Header.Get("X-Hive-Event-Id")
 	}
+	return dedupKeyWith(r, k, body)
+}
+
+// dedupKeyWith derives the idempotency key from a client-chosen key k (empty
+// = none, hash the body), scoped to the writer exactly as dedupKeyFor does.
+// The batch route passes each item's own key.
+func dedupKeyWith(r *http.Request, k string, body json.RawMessage) string {
+	k = strings.TrimSpace(k)
 	if k != "" {
 		return scopedDedupKey(writerTag(r.Context(), clientKey(r)), k)
 	}
 	sum := sha256.Sum256(body)
 	return "sha256:" + hex.EncodeToString(sum[:])
+}
+
+// writerQuotaRefused charges n envelopes to the per-(workspace, writer)
+// append quota (P1-6), answering 429 when it is spent. Content-blind: keyed
+// on the token subject or client address, never the body.
+func (s *Server) writerQuotaRefused(w http.ResponseWriter, r *http.Request, workspace string, n int) bool {
+	return rateRefusedN(w, s.wsWriterLimit, workspace+"|"+writerTag(r.Context(), clientKey(r)), n, refRoomWriterRate, "workspace write quota exceeded")
 }
 
 // maxDedupKeyLen bounds a stored client-chosen idempotency key. The stored

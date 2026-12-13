@@ -317,37 +317,11 @@ func (s *memoryStore) account(key string) *memAccount {
 func (s *memoryStore) AppendEnvelope(ctx context.Context, workspace string, body json.RawMessage, dedupKey string) (uint64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if w := s.workspaces[workspace]; w != nil && dedupKey != "" {
-		if seq, ok := w.dedup[dedupKey]; ok {
-			return seq, nil // already stored — idempotent no-op, even when full
-		}
-	}
-	w, err := s.workspaceForWrite(ctx, workspace, int64(len(body)), 1)
+	out, err := s.appendEnvelopesLocked(ctx, workspace, []EnvelopeAppend{{Body: body, DedupKey: dedupKey}})
 	if err != nil {
 		return 0, err
 	}
-	// Realign envKey with envelopes in case envelopes were populated directly
-	// (older snapshots without keys, or tests): pad the older prefix with empty
-	// keys so the append below stays index-aligned.
-	if len(w.envKey) < len(w.envelopes) {
-		w.envKey = append(make([]string, len(w.envelopes)-len(w.envKey)), w.envKey...)
-	}
-	w.nextSeq++
-	seq := w.nextSeq
-	w.envelopes = append(w.envelopes, Envelope{Seq: seq, Body: body})
-	w.envAt = append(w.envAt, time.Now().Unix())
-	w.envKey = append(w.envKey, dedupKey)
-	if dedupKey != "" {
-		if w.dedup == nil {
-			w.dedup = map[string]uint64{}
-		}
-		w.dedup[dedupKey] = seq
-	}
-	// Wake SSE subscribers — only reached on a genuinely new seq (the dedup
-	// branch above returns first), so a re-push never spams. publish is
-	// non-blocking and takes a separate mutex, so holding s.mu here is safe.
-	s.notify.publish(workspace, seq)
-	return seq, nil
+	return out[0].Seq, nil
 }
 
 func (s *memoryStore) EnvelopesAfter(_ context.Context, workspace string, after uint64) ([]Envelope, error) {
