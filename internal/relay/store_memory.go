@@ -21,7 +21,7 @@ import (
 // processes — that's postgresStore's job (selected by DATABASE_URL), which the
 // Store seam lets drop in with no data migration.
 type memoryStore struct {
-	mu          sync.RWMutex
+	mu          genRWMutex
 	workspaces  map[string]*memWorkspace
 	directory   map[string]*DirAccount // keyed by lowercased login
 	accounts    map[string]*memAccount
@@ -35,6 +35,11 @@ type memoryStore struct {
 	nextIDSeq uint64                 // monotonic id source for users/tokens
 
 	persistPath string // "" = in-memory only
+	// flushMu serialises snapshot writes; flushedGen is the stateGen the
+	// last successful write captured (flushed = at least one write done).
+	flushMu    sync.Mutex
+	flushedGen uint64
+	flushed    bool
 
 	// Structural caps that bound unauthenticated growth (0 = unbounded):
 	//   inboxMaxRows      — per-account inbox rows (oldest evicted past the cap).
