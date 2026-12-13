@@ -43,6 +43,12 @@ curl localhost:8443/v1/health   # ok
   and, when turned on, runs the phone tunnel between the Ligus phone apps
   (iPhone and Android) and a `ligus serve` host, with end-to-end encrypted
   push through APNs and FCM for app builds you publish yourself.
+- **What clients can ask it:** `GET /v1/capabilities` (no token) lists the
+  optional features this relay serves, such as batch push
+  (`POST /v1/workspaces/{id}/envelopes:batch`, up to 100 envelopes in one
+  request and one transaction), and its paging and batch limits. An older
+  relay answers `404`: a client treats that as no optional features
+  ([docs/reference.md](docs/reference.md#capabilities)).
 - **What its operator can see:** ciphertext and its sizes, timing, random
   room ids and client addresses. Never the content.
 

@@ -179,7 +179,7 @@ empty: an unreadable file would otherwise read as unset, and an unset
   volume ([Built-in backups](#built-in-backups-sqlite-store)). Use a local
   disk, not NFS.
 - **Multiple instances:** set `DATABASE_URL` to a shared Postgres — it takes
-  precedence over the snapshot dir, so every instance shares stored state (no
+  precedence over `LANGSTROTH_RELAY_DATA_DIR`, so every instance shares stored state (no
   migration). Short pairing codes, SSE fan-out and rate limits stay per
   process, so the Helm chart runs exactly one sync instance; more than
   one is unsupported.
@@ -514,7 +514,7 @@ record and drop into the box. Every route goes through the access gate.
   `403` key doesn't match, `404` no live record (also for a drop to an unknown
   `cid`), `413` too large, `429` rate-limited, `507` capacity.
 - Records and blobs are stored and returned byte for byte (any JSON value but
-  `null`), on every store, across snapshot restarts.
+  `null`), on every store, across restarts of a durable one (SQLite, Postgres).
 - Reading the drop box doesn't delete anything, so each device of an account
   can keep its own `after` cursor; the owner deletes what all its devices have
   processed with `DELETE …/drop?through=<seq>`. Past the row or byte cap the
@@ -663,7 +663,7 @@ also reads any `404` from register (`PUT /v1/mailboxes/{mailbox}`) as "no
 routes", which is what a reset across tenants gets too.
 
 **Storage.** Mailboxes live in the relay process only, like pairing codes:
-they are not in the snapshot or in Postgres. A restart forgets every
+they are in no store (SQLite or Postgres). A restart forgets every
 registration and live request; Ligus members register again when a call
 answers `mailbox_unknown`, and a request lives 15 minutes at most anyway.
 This matches the Helm chart, which runs exactly one sync process; the
@@ -716,7 +716,7 @@ after that and stays, marked used, until it expires, so the device showing
 the code can tell "used" (a request should arrive) from `code_unknown`.
 
 **Restarts.** Codes live in the relay process with the mailboxes, never in
-the snapshot or Postgres. After a restart the status call answers
+the SQLite or Postgres store. After a restart the status call answers
 `code_unknown`; the device that shows the code registers its mailbox again
 and posts the same code again (`201`), so the person keeps the code they
 were given.
@@ -929,7 +929,7 @@ they authenticate themselves, so they bypass the bearer-token gate):
 | `GET /v1/tunnel/connect?host=…` | phone | host-signed `hpc1` credential + proof-of-possession signature (or a pairing-window tag to enroll), then a 1:1 splice to the host |
 | `POST /v1/tunnel/revoke` | host | revoke one phone without the control socket: `{"v":1,hostId,pid,exp,ts,nonce,sig}`, `sig` = Ed25519 by the registered host key over `ctx("host-revoke", hostId, pid, u64be(exp), u64be(ts), nonce)`; `ts` within ±300 s (else `401 {"error":"clock_skew","now"}`), each nonce once (`409 replayed`). Records the revocation, drops the push token, closes live sessions with `4003`, and answers `{"ok":true,"pid","revokedUntil","sessionsClosed","pushTokenRemoved"}`. Idempotent; a host can only name its own `hostId` |
 
-What the relay stores (both backends; part of the snapshot / database):
+What the relay stores (SQLite and Postgres; part of the database):
 registered hosts `(host_id, pub, created_at, last_seen)`, revoked phones
 `(host_id, pid, exp)` until their credentials would have expired, and push
 tokens (one per phone: an APNs device token, or an FCM registration token and
@@ -1129,7 +1129,7 @@ The package is internal: code outside this module can't import it.
 
 Seams:
 
-- **`Store`** — durable backend (in-memory/snapshot or Postgres built in);
+- **`Store`** — durable backend (embedded SQLite, Postgres, or a throwaway in-memory one built in);
   includes the user/token store behind the admin API.
 - **`EntitlementVerifier`** — admission policy (open / allowlist / signed from
   env, `StoreEntitlementVerifier` for tokens managed over the admin API, or
