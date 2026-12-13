@@ -18,7 +18,7 @@ COPY --from=build /out/langstroth-relay /usr/local/bin/langstroth-relay
 COPY deploy/container/entrypoint.sh /usr/local/bin/entrypoint.sh
 RUN chmod +x /usr/local/bin/entrypoint.sh
 # Listens on 0.0.0.0:8443 unless $PORT or LANGSTROTH_RELAY_ADDR says
-# otherwise. entrypoint.sh defaults the snapshot store to /data when
+# otherwise. entrypoint.sh defaults the SQLite store to /data (relay.db) when
 # LANGSTROTH_RELAY_DATA_DIR is unset. Set DATABASE_URL for a shared Postgres
 # store (horizontal scaling / HA, no data migration) — it takes precedence.
 EXPOSE 8443

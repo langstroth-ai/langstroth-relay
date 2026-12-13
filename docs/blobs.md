@@ -175,11 +175,10 @@ Blobs don't count toward the envelope room quotas
 attachment quota never stops a workspace's messages. They are not a way
 around the relay's storage bounds, though:
 
-- On the memory store every blob counts toward
-  `LANGSTROTH_RELAY_MAX_STORE_BYTES` (the heap budget; unbounded when unset
-  outside the chart), and their bytes are saved under the data directory.
-  Raise the budget, the pod memory and the volume if you expect many
-  attachments, or use Postgres.
+- On the memory and SQLite stores every blob counts toward
+  `LANGSTROTH_RELAY_MAX_STORE_BYTES` (the heap or disk budget; unbounded
+  when unset outside the chart). Raise the budget, the pod memory or the
+  volume if you expect many attachments, or use Postgres.
 - Blobs never create a room, so with `LANGSTROTH_RELAY_MAX_ROOMS` set the
   relay holds at most `MAX_ROOMS × BLOB_ROOM_MAX_BYTES` of blobs. Set
   `LANGSTROTH_RELAY_BLOB_TOTAL_MAX_BYTES` for a hard relay-wide bound.
@@ -195,6 +194,9 @@ per-workspace quotas, on a relay open to untrusted clients.
 
 ## Storage
 
+- **SQLite store** (`LANGSTROTH_RELAY_DATA_DIR`): blobs are rows in
+  `relay_blobs` in `relay.db`, with the same per-scope usage table as
+  Postgres, and are in its backups.
 - **Memory store:** blobs are held in memory under the store lock. With
   persistence on, each blob's bytes are also written to their own file
   under `<data dir>/blobs/` (owner-only, named by a hash of the workspace and

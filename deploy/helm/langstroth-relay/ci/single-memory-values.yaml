@@ -1,4 +1,4 @@
-# CI: single pod, memory store snapshotted to a PVC.
+# CI: single pod, SQLite store on a PVC.
 image:
   repository: langstroth-relay
   tag: ci

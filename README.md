@@ -18,7 +18,7 @@ curl localhost:8443/v1/health   # ok
 
 - **Content-blind.** Clients post sealed envelopes; the relay never holds a
   workspace key and never sees plaintext, file names or forge tokens.
-- **One Go binary.** Memory with a JSON snapshot, or Postgres; Docker,
+- **One Go binary.** Embedded SQLite, or Postgres; Docker,
   Compose, systemd or Helm. Clients need `https://` in front of it.
 - **Self-documenting.** `langstroth-relay help` lists every command and
   setting; `langstroth-relay check --json` checks a configuration.
@@ -64,7 +64,7 @@ creates a workspace picks a relay.
 ## Quick start
 
 ```sh
-go run ./cmd/langstroth-relay        # serves http on 0.0.0.0:8443, in memory
+LANGSTROTH_RELAY_STORE=memory go run ./cmd/langstroth-relay   # serves http on 0.0.0.0:8443, in memory
 curl localhost:8443/v1/health        # ok
 go run ./cmd/langstroth-relay help   # every command, setting and help topic
 ```
@@ -75,7 +75,7 @@ Docker Compose, systemd and Helm sequences plus what a PaaS needs, and
 `langstroth-relay check --json` checks a configuration (and, with `--url`, a running relay).
 
 Keep data across restarts with `LANGSTROTH_RELAY_DATA_DIR=/some/dir`
-(memory plus a JSON snapshot), or point several processes' storage at
+(an embedded SQLite database, `relay.db`), or point several processes' storage at
 Postgres with `DATABASE_URL`. `deploy/agent/local.sh start` runs a built
 binary on loopback with a data dir and prints JSON with `--json`.
 
@@ -135,9 +135,9 @@ The ones most deployments touch:
 |---|---|---|
 | `PORT` / `LANGSTROTH_RELAY_ADDR` | `0.0.0.0:8443` | bind address |
 | `DATABASE_URL` | empty | shared Postgres store |
-| `LANGSTROTH_RELAY_DATA_DIR` | empty | memory store with a JSON snapshot here |
+| `LANGSTROTH_RELAY_DATA_DIR` | empty | embedded SQLite store (`relay.db`) here; set this, `DATABASE_URL` or `LANGSTROTH_RELAY_STORE=memory`, or the relay refuses to start |
 | `LANGSTROTH_RELAY_REQUIRE_DB` | off | `1`: refuse to start without `DATABASE_URL` |
-| `LANGSTROTH_RELAY_BACKUP` | `on` | memory store: hourly, rotated backups of the snapshot in `<data dir>/backups`, restored at startup when the snapshot is missing or unreadable ([docs/deploy.md](docs/deploy.md#backups)) |
+| `LANGSTROTH_RELAY_BACKUP` | `on` | SQLite store: hourly, rotated backups of the database in `<data dir>/backups`, restored at startup when `relay.db` is missing ([docs/deploy.md](docs/deploy.md#backups)) |
 | `LANGSTROTH_RELAY_TOKEN_PUBKEY` | empty | require signed `hrt1` access tokens from this Ed25519 issuer |
 | `LANGSTROTH_RELAY_ACCESS_TOKENS` | empty | static bearer-token allowlist |
 | `LANGSTROTH_RELAY_WORKSPACE_SCOPE` | `off` | `claims` or `strict`: confine signed tokens to their workspaces |

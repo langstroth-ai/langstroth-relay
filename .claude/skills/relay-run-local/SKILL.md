@@ -14,7 +14,7 @@ widen the bind address on your own.
 
 Default: `$LANGSTROTH_RELAY_DATA_DIR`, else `~/.local/state/langstroth-relay`. For a
 throwaway test use `mktemp -d`. The relay's store lives there
-(`relay-state.json`); deleting it deletes every workspace's envelopes on this
+(`relay.db`); deleting it deletes every workspace's envelopes on this
 relay, so only do that when the human says so.
 
 ## 2. Build (needs Go) and start

@@ -306,8 +306,9 @@ Helm (Kubernetes, the published OCI chart)
     kubectl -n langstroth-relay port-forward svc/langstroth-relay 8443:8443 &
     curl -fsS http://127.0.0.1:8443/v1/health
 
-  That is one pod on the memory store (state is lost when the pod restarts).
-  For a team: --set database.mode=bundled, cnpg or external (Postgres; the
+  That is one pod on the memory store (LANGSTROTH_RELAY_STORE=memory; state
+  is lost when the pod restarts). --set persistence.enabled=true keeps it in
+  SQLite on a PVC (one pod). For a team: --set database.mode=bundled, cnpg or external (Postgres; the
   chart then splits sync and tunnel pods and sets
   LANGSTROTH_RELAY_REQUIRE_DB=1), and ingress.* with TLS. Settings go in
   config.env, secrets in a Secret named by config.existingSecret (mounted
@@ -325,7 +326,9 @@ On a PaaS (any platform that runs a container image)
     as the platform's secrets, or as files (X_FILE).
   - Storage: the platform's Postgres in DATABASE_URL with
     LANGSTROTH_RELAY_REQUIRE_DB=1, or a volume with LANGSTROTH_RELAY_DATA_DIR
-    pointing at it.
+    pointing at it (SQLite; a local disk, not a network filesystem). With
+    neither the relay refuses to start (LANGSTROTH_RELAY_STORE=memory for a
+    throwaway relay).
   - Health check: HTTP GET /v1/health.
   - Exactly one instance, always on (no scale-to-zero: tunnels and event
     streams are long-lived). TLS is the platform's edge; set
@@ -733,8 +736,8 @@ GET /v1/health answers 503
 
 "no backup could be restored" at startup
   relay.db is missing and every backup failed a check
-  (the message says which: owner, mode, size, not a snapshot, named in the
-  future). Fix the files (owned by the relay's user, chmod 600, the
+  (the message says which: owner, mode, size, not a relay database or
+  snapshot, named in the future). Fix the files (owned by the relay's user, chmod 600, the
   directory not writable by others), or restore one by hand with
   "langstroth-relay restore --from PATH", or set
   LANGSTROTH_RELAY_BACKUP_RESTORE=off to start empty.

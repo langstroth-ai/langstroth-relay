@@ -116,7 +116,7 @@ deploy/agent/local.sh verify --data-dir $D --json   # health, /metrics gated, lo
 deploy/agent/local.sh stop   --data-dir $D --json   # data kept
 ```
 
-The data dir holds `relay-state.json` (the store), `secrets/` (mode 700,
+The data dir holds `relay.db` (the SQLite store, with `-wal`/`-shm` files and `relay.lock`), `secrets/` (mode 700,
 read through `LANGSTROTH_RELAY_SECRETS_DIR`) and `run/` (pid, log). Clients use
 `http://127.0.0.1:8443`. A non-loopback `--addr` is refused unless the human
 chose it (`--human-approved-exposure`); put TLS in front. The

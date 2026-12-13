@@ -129,10 +129,10 @@ empty. The shape is what the langstroth-postgres library expects.
 {{- fail "tunnel.mode=allowlist needs tunnel.allowedHosts" -}}
 {{- end -}}
 {{- if and (eq (include "langstroth-relay.topology" .) "split") (not (include "langstroth-relay.hasDatabase" .)) -}}
-{{- fail "topology=split needs Postgres (database.mode external, cnpg or bundled): two pods cannot share the in-memory store. Use topology=single for a memory store." -}}
+{{- fail "topology=split needs Postgres (database.mode external, cnpg or bundled): two pods cannot share the in-memory or SQLite store. Use topology=single without a database." -}}
 {{- end -}}
 {{- if and .Values.persistence.enabled (include "langstroth-relay.hasDatabase" .) -}}
-{{- fail "persistence is the memory-store snapshot; it is not used with a database" -}}
+{{- fail "persistence is the SQLite data directory; it is not used with a database" -}}
 {{- end -}}
 {{- if and .Values.tunnel.apns.existingSecret (eq .Values.tunnel.apns.existingSecret .Values.config.existingSecret) -}}
 {{- fail "tunnel.apns.existingSecret must not be config.existingSecret: that Secret is loaded into every pod, relay-sync included. Put the APNs key in a Secret of its own." -}}
@@ -178,7 +178,7 @@ empty. The shape is what the langstroth-postgres library expects.
 {{- fail "sync.pdb: a PodDisruptionBudget on a single relay-sync replica only blocks node drains; relay-sync HA is unsupported in 2.0" -}}
 {{- end -}}
 {{- if and .Values.persistence.enabled (eq (include "langstroth-relay.topology" .) "split") -}}
-{{- fail "persistence (memory-store snapshot) only works with topology=single" -}}
+{{- fail "persistence (the SQLite data directory) only works with topology=single" -}}
 {{- end -}}
 {{- end -}}
 

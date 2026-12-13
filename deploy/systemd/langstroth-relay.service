@@ -10,7 +10,7 @@
 #
 # The service runs as a throwaway user (DynamicUser) with no capabilities.
 # State lives in /var/lib/langstroth-relay (StateDirectory), used by the
-# snapshot store when DATABASE_URL is unset.
+# SQLite store when DATABASE_URL is unset.
 
 [Unit]
 Description=Langstroth relay (end-to-end-encrypted sync relay for Ligus)
@@ -25,15 +25,15 @@ StartLimitBurst=5
 Type=exec
 ExecStart=/usr/local/bin/langstroth-relay
 EnvironmentFile=/etc/langstroth-relay/env
-# Default store when the env file sets no DATABASE_URL: memory plus a JSON
-# snapshot here. DATABASE_URL in the env file takes precedence.
+# Default store when the env file sets no DATABASE_URL: SQLite (relay.db)
+# here. DATABASE_URL in the env file takes precedence.
 Environment=LANGSTROTH_RELAY_DATA_DIR=/var/lib/langstroth-relay
 StateDirectory=langstroth-relay
 StateDirectoryMode=0700
 DynamicUser=yes
 UMask=0077
 
-# The relay flushes its snapshot on SIGTERM; give it time.
+# The relay takes a last backup on SIGTERM; give it time.
 KillSignal=SIGTERM
 TimeoutStopSec=30
 Restart=on-failure

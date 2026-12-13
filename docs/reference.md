@@ -23,13 +23,14 @@ names (`LANGSTROTH_RELAY_TRUSTED_PROXIES`), with IPv6 keyed on its /64.
 |---|---|---|
 | `PORT` / `LANGSTROTH_RELAY_ADDR` | `0.0.0.0:8443` | bind address (`$PORT` wins) |
 | `DATABASE_URL` | empty | shared **Postgres** store → horizontal scaling / HA (no data migration) |
-| `LANGSTROTH_RELAY_DATA_DIR` | empty | in-memory store + JSON snapshot here (single instance). Ignored if `DATABASE_URL` is set |
+| `LANGSTROTH_RELAY_DATA_DIR` | empty | embedded SQLite store (`relay.db`) here, one relay process per directory. Ignored if `DATABASE_URL` is set. An older `relay-state.json` here is imported once into an empty database |
+| `LANGSTROTH_RELAY_STORE` | empty | `memory`: keep everything in memory (lost on restart), for tests and throwaway relays. Refused together with `DATABASE_URL` or `LANGSTROTH_RELAY_DATA_DIR`. With none of the three set the relay refuses to start |
 | `LANGSTROTH_RELAY_REQUIRE_DB` | off | `1`: refuse to start without `DATABASE_URL` instead of falling back to memory |
-| `LANGSTROTH_RELAY_BACKUP` | `on` | Memory store with a data dir: copy `relay-state.json`, gzipped, into the backup directory every interval and on shutdown. No effect with `DATABASE_URL`. A value other than on/off stops the relay. See [Built-in backups](#built-in-backups-memory-store) |
+| `LANGSTROTH_RELAY_BACKUP` | `on` | SQLite store: copy the database, gzipped, into the backup directory every interval and on shutdown. No effect with `DATABASE_URL`. A value other than on/off stops the relay. See [Built-in backups](#built-in-backups-sqlite-store) |
 | `LANGSTROTH_RELAY_BACKUP_DIR` | `<data dir>/backups` | Where backups go (created mode `0700`); refused when it is a symlink or writable by others |
 | `LANGSTROTH_RELAY_BACKUP_INTERVAL` | `1h` | Go duration, at least `1m`. An unchanged or empty state is skipped |
 | `LANGSTROTH_RELAY_BACKUP_KEEP` | `24` | Backups kept (1 to 10000); older ones are deleted |
-| `LANGSTROTH_RELAY_BACKUP_RESTORE` | `on` | At startup, restore the newest good backup when `relay-state.json` is missing or unreadable; `off` starts empty |
+| `LANGSTROTH_RELAY_BACKUP_RESTORE` | `on` | At startup, restore the newest good backup when `relay.db` is missing; `off` starts empty |
 | `LANGSTROTH_RELAY_TOKEN_PUBKEY` | empty | Ed25519 public key → require **signed** access tokens. A key that doesn't parse denies every token |
 | `LANGSTROTH_RELAY_ACCESS_TOKENS` | empty | comma-separated static allowlist (coarse gate) |
 | `LANGSTROTH_RELAY_WORKSPACE_SCOPE` | `off` | `off`, `claims` or `strict`: confine signed tokens to the workspace ids in their `workspaces` claim. See [Optional access gating](#optional-access-gating) |
@@ -52,7 +53,7 @@ names (`LANGSTROTH_RELAY_TRUSTED_PROXIES`), with IPv6 keyed on its /64.
 |---|---|---|
 | `LANGSTROTH_RELAY_MAX_ENVELOPES` | removed | **Removed.** Evicting a room's oldest envelopes dropped its seed and broke every device that joined later. The relay refuses to start while it is set to anything but `0`; use `LANGSTROTH_RELAY_ROOM_MAX_ENVELOPES` (refuses with `507`) |
 | `LANGSTROTH_RELAY_RETENTION_DAYS` | removed | **Removed**, for the same reason; refused unless `0`. Use `LANGSTROTH_RELAY_ROOM_RETENTION_DAYS` (whole idle rooms) |
-| `LANGSTROTH_RELAY_MAX_STORE_BYTES` | `0` (unbounded) | memory store: cap on workspace bytes held across all workspaces (envelope bodies, keyring rows, candidate and presence blobs, per-workspace overhead). Writes past it answer `507`. Set it below your memory limit on any relay reachable by untrusted clients |
+| `LANGSTROTH_RELAY_MAX_STORE_BYTES` | `0` (unbounded) | memory store: cap on workspace bytes held across all workspaces (envelope bodies, keyring rows, candidate and presence blobs, per-workspace overhead). SQLite store: cap on room bytes plus attachment bytes on disk. Writes past it answer `507`. Set it below your memory limit (or disk) on any relay reachable by untrusted clients |
 | `LANGSTROTH_RELAY_MAX_BODY_BYTES` | `4194304` (4 MiB) | max JSON request-body size |
 | `LANGSTROTH_RELAY_MAX_LIST_BYTES` | `16777216` (16 MiB) | bound on one `GET …/keyring`, `…/candidates` or `…/presence` response, by stored blob bytes (`0` = unbounded). At least one row is always returned |
 | `LANGSTROTH_RELAY_MAX_KEYRING_PER_WS` | `2000` | key rotations stored per workspace. Past it a new rotation gets `507`; stored rotations are never evicted |
@@ -146,7 +147,8 @@ names (`LANGSTROTH_RELAY_TRUSTED_PROXIES`), with IPv6 keyed on its /64.
 | `LANGSTROTH_RELAY_FCM_APPS` | empty | Android package names this relay may push to, comma-separated (for example the release and a debug build) |
 
 Storage selection: `DATABASE_URL` → Postgres; else `LANGSTROTH_RELAY_DATA_DIR` →
-memory+snapshot; else in-memory only.
+SQLite (`relay.db`); else `LANGSTROTH_RELAY_STORE=memory` → in memory only;
+else the relay refuses to start.
 
 **Pod roles.** `LANGSTROTH_RELAY_ROUTES=tunnel` serves only `/v1/tunnel/*`,
 `/v1/health` and `/metrics` (the Helm chart sets it on the tunnel pod, so
@@ -172,8 +174,10 @@ empty: an unreadable file would otherwise read as unset, and an unset
 ## Persistence & scaling
 
 - **Single instance:** mount a volume at `/data` and set `LANGSTROTH_RELAY_DATA_DIR=/data`
-  (JSON snapshot store; survives restarts). The relay keeps rotated backups
-  of the snapshot on that volume ([Built-in backups](#built-in-backups-memory-store)).
+  (embedded SQLite store; survives restarts, each write is on disk before it
+  is acknowledged). The relay keeps rotated backups of the database on that
+  volume ([Built-in backups](#built-in-backups-sqlite-store)). Use a local
+  disk, not NFS.
 - **Multiple instances:** set `DATABASE_URL` to a shared Postgres — it takes
   precedence over the snapshot dir, so every instance shares stored state (no
   migration). Short pairing codes, SSE fan-out and rate limits stay per
@@ -184,19 +188,21 @@ empty: an unreadable file would otherwise read as unset, and an unset
   PITR) or `bundled` (one hardened pod with TLS and nightly dumps, no HA).
   See `deploy/helm/langstroth-relay/README.md`, "Database".
 
-### Built-in backups (memory store)
+### Built-in backups (SQLite store)
 
 With `LANGSTROTH_RELAY_DATA_DIR` set (and no `DATABASE_URL`), the relay copies
-its last written snapshot every hour and on shutdown to
-`<data dir>/backups/relay-backup-<UTC time>.json.gz` (gzipped
-`relay-state.json`, mode `0600`, directory `0700`) and keeps the newest 24. A
-state that is empty, or unchanged since the newest backup, is skipped, so a
-wiped or idle relay never rotates good backups away.
+its database (`VACUUM INTO`, consistent while it serves) every hour and on
+shutdown to `<data dir>/backups/relay-backup-<UTC time>.db.gz` (gzipped,
+mode `0600`, directory `0700`, attachments included) and keeps the newest
+24. A database that is empty, or unchanged since the newest backup, is
+skipped, so a wiped or idle relay never rotates good backups away. Backups
+taken by older relays (`.json.gz`, the memory store's snapshot) are kept,
+rotated with the rest and can still be restored.
 
-At startup an unreadable `relay-state.json` is moved aside to
-`relay-state.json.unreadable-<time>`; when there is then no snapshot, the
-newest backup that passes its checks becomes `relay-state.json` and the log
-says `restored state from backup`. A snapshot that reads is never replaced.
+At startup, when `relay.db` is missing, the newest backup that passes its
+checks becomes `relay.db` (a `.json.gz` becomes `relay-state.json` and is
+imported) and the log says `restored state from backup`. A database that
+exists is never replaced.
 When there are backups but none passes its checks, the relay refuses to
 start rather than serve an empty store (every roster unclaimed); with no
 backups at all it starts empty. A restore undoes everything since that
@@ -204,21 +210,21 @@ backup, including removed members, revoked tunnel hosts and deleted tokens:
 repeat those after a restore. A backup named more than 10 minutes in the
 future (a wrong clock) is never restored or rotated away.
 To restore an older backup, stop the relay and run
-`langstroth-relay restore --from relay-backup-<time>.json.gz` (no `--from`:
-the newest); the current snapshot moves to
-`relay-state.json.before-restore-<time>`. `langstroth-relay check` reports
-the backups on its `backup` line.
+`langstroth-relay restore --from relay-backup-<time>.db.gz` (no `--from`:
+the newest; it refuses while a relay holds the data directory); the current
+database moves to `relay.db.before-restore-<time>`. `langstroth-relay check`
+reports the backups on its `backup` line.
 
 A restore reads only a regular file (not a symlink) with an exact backup
 name, owned by the relay's user and not writable by group or others, from a
 directory others can't write; it bounds the decompressed size (4 GiB, or
-4 x `LANGSTROTH_RELAY_MAX_STORE_BYTES` + 256 MiB) and parses the result as a
-snapshot before changing anything.
+4 x `LANGSTROTH_RELAY_MAX_STORE_BYTES` + 256 MiB) and checks the result (SQLite's
+`quick_check` and the schema version for a `.db.gz`, a snapshot parse for a
+`.json.gz`) before changing anything.
 
 Limits: backups share the data volume unless `LANGSTROTH_RELAY_BACKUP_DIR`
 points elsewhere, so copy that directory off the host to survive losing the
-volume. Attachment bytes (`blobs/`) are not included; on load, blobs whose
-bytes are missing or don't match their SHA-256 are dropped. Postgres relays
+volume. Postgres relays
 use the database's own backups. `langstroth-relay help backup` has the
 details.
 
