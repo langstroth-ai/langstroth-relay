@@ -52,45 +52,49 @@ func req(t *testing.T, method, url, token string, body any) (int, []byte) {
 // ── Store-level ──────────────────────────────────────────────────────────────
 
 func TestClaimFirstWins(t *testing.T) {
-	s := newMemoryStore()
-	ctx := context.Background()
-	ok, err := s.ClaimWorkspace(ctx, "w", "github:1", "alice", 100)
-	if err != nil || !ok {
-		t.Fatalf("first claim should succeed: ok=%v err=%v", ok, err)
-	}
-	ok, _ = s.ClaimWorkspace(ctx, "w", "github:2", "bob", 200)
-	if ok {
-		t.Fatal("second claim must be a no-op (already claimed)")
-	}
-	role, found, _ := s.MemberRole(ctx, "w", "github:1")
-	if !found || role != "owner" {
-		t.Fatalf("claimer should be owner, got %q found=%v", role, found)
-	}
-	if _, found, _ := s.MemberRole(ctx, "w", "github:2"); found {
-		t.Fatal("the losing claimant must not be enrolled")
-	}
+	eachStore(t, func(t *testing.T, mk func() Store) {
+		s := mk()
+		ctx := context.Background()
+		ok, err := s.ClaimWorkspace(ctx, "w", "github:1", "alice", 100)
+		if err != nil || !ok {
+			t.Fatalf("first claim should succeed: ok=%v err=%v", ok, err)
+		}
+		ok, _ = s.ClaimWorkspace(ctx, "w", "github:2", "bob", 200)
+		if ok {
+			t.Fatal("second claim must be a no-op (already claimed)")
+		}
+		role, found, _ := s.MemberRole(ctx, "w", "github:1")
+		if !found || role != "owner" {
+			t.Fatalf("claimer should be owner, got %q found=%v", role, found)
+		}
+		if _, found, _ := s.MemberRole(ctx, "w", "github:2"); found {
+			t.Fatal("the losing claimant must not be enrolled")
+		}
+	})
 }
 
 func TestUpsertAndRemove(t *testing.T) {
-	s := newMemoryStore()
-	ctx := context.Background()
-	s.ClaimWorkspace(ctx, "w", "github:1", "alice", 1)
-	if err := s.UpsertMember(ctx, "w", "github:2", "bob", "contributor", "github:1", 2); err != nil {
-		t.Fatal(err)
-	}
-	// role change via upsert
-	s.UpsertMember(ctx, "w", "github:2", "bob", "admin", "github:1", 3)
-	if role, _, _ := s.MemberRole(ctx, "w", "github:2"); role != "admin" {
-		t.Fatalf("role should be admin after upsert, got %q", role)
-	}
-	members, _ := s.WorkspaceMembers(ctx, "w")
-	if len(members) != 2 || members[0].Role != "owner" { // sorted rank desc
-		t.Fatalf("expected 2 members, owner first: %+v", members)
-	}
-	s.RemoveMember(ctx, "w", "github:2")
-	if _, found, _ := s.MemberRole(ctx, "w", "github:2"); found {
-		t.Fatal("member should be gone after remove")
-	}
+	eachStore(t, func(t *testing.T, mk func() Store) {
+		s := mk()
+		ctx := context.Background()
+		s.ClaimWorkspace(ctx, "w", "github:1", "alice", 1)
+		if err := s.UpsertMember(ctx, "w", "github:2", "bob", "contributor", "github:1", 2); err != nil {
+			t.Fatal(err)
+		}
+		// role change via upsert
+		s.UpsertMember(ctx, "w", "github:2", "bob", "admin", "github:1", 3)
+		if role, _, _ := s.MemberRole(ctx, "w", "github:2"); role != "admin" {
+			t.Fatalf("role should be admin after upsert, got %q", role)
+		}
+		members, _ := s.WorkspaceMembers(ctx, "w")
+		if len(members) != 2 || members[0].Role != "owner" { // sorted rank desc
+			t.Fatalf("expected 2 members, owner first: %+v", members)
+		}
+		s.RemoveMember(ctx, "w", "github:2")
+		if _, found, _ := s.MemberRole(ctx, "w", "github:2"); found {
+			t.Fatal("member should be gone after remove")
+		}
+	})
 }
 
 // ── Guard ────────────────────────────────────────────────────────────────────

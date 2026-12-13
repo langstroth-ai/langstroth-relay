@@ -92,21 +92,23 @@ func TestInviteRevoke(t *testing.T) {
 
 // Store-level: RedeemInvite honors expiry + use caps.
 func TestRedeemInviteRules(t *testing.T) {
-	s := newMemoryStore()
-	ctx := context.Background()
-	s.CreateInvite(ctx, "w", "id1", HashToken("codeA"), "viewer", "github:1", 0, 2, 1)
-	// Two redemptions succeed, the third fails (maxUses=2).
-	for i := 0; i < 2; i++ {
-		if role, ok, _ := s.RedeemInvite(ctx, "w", HashToken("codeA"), 10); !ok || role != "viewer" {
-			t.Fatalf("redeem %d should succeed as viewer", i)
+	eachStore(t, func(t *testing.T, mk func() Store) {
+		s := mk()
+		ctx := context.Background()
+		s.CreateInvite(ctx, "w", "id1", HashToken("codeA"), "viewer", "github:1", 0, 2, 1)
+		// Two redemptions succeed, the third fails (maxUses=2).
+		for i := 0; i < 2; i++ {
+			if role, ok, _ := s.RedeemInvite(ctx, "w", HashToken("codeA"), 10); !ok || role != "viewer" {
+				t.Fatalf("redeem %d should succeed as viewer", i)
+			}
 		}
-	}
-	if _, ok, _ := s.RedeemInvite(ctx, "w", HashToken("codeA"), 10); ok {
-		t.Fatal("third redeem must fail (use cap)")
-	}
-	// Expired invite is refused.
-	s.CreateInvite(ctx, "w", "id2", HashToken("codeB"), "viewer", "github:1", 100 /*expiresAt*/, 0, 1)
-	if _, ok, _ := s.RedeemInvite(ctx, "w", HashToken("codeB"), 200 /*now>exp*/); ok {
-		t.Fatal("expired invite must be refused")
-	}
+		if _, ok, _ := s.RedeemInvite(ctx, "w", HashToken("codeA"), 10); ok {
+			t.Fatal("third redeem must fail (use cap)")
+		}
+		// Expired invite is refused.
+		s.CreateInvite(ctx, "w", "id2", HashToken("codeB"), "viewer", "github:1", 100 /*expiresAt*/, 0, 1)
+		if _, ok, _ := s.RedeemInvite(ctx, "w", HashToken("codeB"), 200 /*now>exp*/); ok {
+			t.Fatal("expired invite must be refused")
+		}
+	})
 }

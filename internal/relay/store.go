@@ -203,10 +203,12 @@ func mustJSON(v any) json.RawMessage {
 // instances goes through this interface, so the backend is a deployment choice
 // with no future data migration:
 //
-//   - memoryStore — in-process maps + an optional JSON snapshot (self-host
-//     default, zero deps, what tests run against).
-//   - postgresStore (Phase 2) — a shared SQL store selected via DATABASE_URL,
-//     so running multiple relay instances works with no data migration.
+//   - sqliteStore — an embedded SQLite database in LANGSTROTH_RELAY_DATA_DIR
+//     (the self-host default: one relay process, no external service).
+//   - postgresStore — a shared SQL store selected via DATABASE_URL, so
+//     running multiple relay instances works.
+//   - memoryStore — in-process maps (LANGSTROTH_RELAY_STORE=memory for
+//     throwaway relays; most handler tests run against it).
 //
 // Ephemeral, instance-local state (short pairing codes) stays out of here — see
 // the Server. friendCap is threaded through the friend-graph methods so the

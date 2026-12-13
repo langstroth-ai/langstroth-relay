@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Runs the relay as a single local binary (no Kubernetes, no Docker): a
-# personal relay on a laptop or home server. Memory store snapshotted to a
-# data directory; bound to 127.0.0.1 unless the human chooses otherwise.
+# personal relay on a laptop or home server. SQLite store in a data
+# directory; bound to 127.0.0.1 unless the human chooses otherwise.
 #
 #   deploy/agent/local.sh build  [--bin PATH]
 #   deploy/agent/local.sh start  [--data-dir DIR] [--port 8443] [--addr 127.0.0.1] [--bin PATH]
@@ -13,7 +13,7 @@
 #
 # Layout under the data directory (default $LANGSTROTH_RELAY_DATA_DIR, else
 # ~/.local/state/langstroth-relay):
-#   relay-state.json        the relay's snapshot (the relay writes it)
+#   relay.db                the relay's SQLite store (with -wal, -shm, relay.lock)
 #   secrets/                LANGSTROTH_RELAY_SECRETS_DIR (mode 700): a generated
 #                           LANGSTROTH_RELAY_METRICS_TOKEN; values never printed
 #   run/langstroth-relay.pid     the running process

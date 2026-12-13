@@ -77,3 +77,22 @@ func TestCapabilitiesFollowTheStore(t *testing.T) {
 		t.Fatalf("batch route on a store without batch append: %d", rec.Code)
 	}
 }
+
+// The data-dir default (SQLite) serves batch push and wakes event streams in
+// process, so it advertises both.
+func TestCapabilitiesOnTheSQLiteStore(t *testing.T) {
+	s := New(Options{Store: sqliteTestStore(t), Entitlement: entitlementPolicy{kind: entOpen}})
+	h := s.Handler()
+	_, m, body := getCapabilities(t, h)
+	if m["batchPush"] != true || m["notify"] != "inprocess" {
+		t.Fatalf("sqlite store: %s", body)
+	}
+	if !strings.Contains(body, `"batchMaxEnvelopes":100`) {
+		t.Fatalf("batch limit missing: %s", body)
+	}
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/workspaces/w/envelopes:batch", strings.NewReader(`{"envelopes":[{"body":1},{"body":2}]}`)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("batch push on sqlite: %d %s", rec.Code, rec.Body)
+	}
+}

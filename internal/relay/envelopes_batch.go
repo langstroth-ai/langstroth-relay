@@ -24,7 +24,7 @@ import (
 // duplicate=true marks an item whose key was already stored, or appeared
 // earlier in the batch; its seq is the stored one.
 //
-// Registered only when the Store implements EnvelopeBatchStore (both built-in
+// Registered only when the Store implements EnvelopeBatchStore (all built-in
 // stores do); GET /v1/capabilities reports it as batchPush.
 
 // maxBatchEnvelopes caps the items of one batch.

@@ -30,7 +30,7 @@ in two shapes:
 | `topology` | Renders | Store |
 |---|---|---|
 | `split` | `<release>-sync` Deployment (every route except `/v1/tunnel/*`, `LANGSTROTH_RELAY_TUNNEL=off`, exactly one replica in 2.0, `Recreate`) and `<release>-tunnel` Deployment (`/v1/tunnel/*`, exactly one replica, `strategy: Recreate`) | Postgres (required) |
-| `single` | one Deployment, every route, one replica, `Recreate` | Postgres, or memory with an optional snapshot PVC |
+| `single` | one Deployment, every route, one replica, `Recreate` | Postgres, SQLite on a PVC (`persistence.enabled`), or memory |
 | `auto` (default) | `split` when a database is configured, else `single` | |
 
 `Recreate` matters for the tunnel: with a rolling update the old pod keeps a
@@ -64,7 +64,9 @@ helm test langstroth-relay -n langstroth-relay
 ```
 
 To try it without a database, leave out the `database.*` and secret lines:
-the chart runs one pod (`deploy/langstroth-relay`) on the in-memory store. Expose it with
+the chart runs one pod (`deploy/langstroth-relay`) on the in-memory store
+(`LANGSTROTH_RELAY_STORE=memory`, lost on restart); add
+`--set persistence.enabled=true` to keep state in SQLite on a PVC. Expose it with
 `ingress.enabled` or `httpRoute.enabled` (TLS at the ingress; clients require
 `https://`), and set `clientIP.trustedProxies` to the ingress's addresses.
 Upgrade with `helm upgrade ... --version <new>`; roll back with
@@ -108,7 +110,7 @@ The relay's PostgreSQL is one choice, `database.mode`:
 | `external` | nothing: you point at a Postgres you run (RDS, Cloud SQL, Crunchy Bridge, a VM) | your DSN from a Secret; use `sslmode=verify-full` | the provider's | the provider's PITR | production, when you have a managed Postgres |
 | `cnpg` | a [CloudNativePG](https://cloudnative-pg.io) `Cluster` in the release namespace | TLS `verify-full` against the operator's CA; non-TLS refused | `instances: 3` (or more): streaming replicas, automatic failover | WAL archiving + `ScheduledBackup` to object storage (PITR) | production in-cluster |
 | `bundled` | one hardened Postgres pod (StatefulSet) | TLS `verify-full` (your certificate or cert-manager), `scram-sha-256` | none: one pod, one volume | `pg_dump` CronJob to a PVC, with retention and a restore switch | small self-hosts |
-| `none` | nothing (memory store) | | | | kind/k3d, `topology=single` only |
+| `none` | nothing: SQLite on a PVC (`persistence.enabled`), else memory | | none: one pod | SQLite: hourly copies in the PVC's `backups/` | kind/k3d, small trials, `topology=single` only |
 
 Every mode keeps secrets out of the environment. For `cnpg` and `bundled` the
 DSN (a ConfigMap) carries no password: it names a `pgpass` file and the server
@@ -354,7 +356,7 @@ maps to `external`.
 | `database.cnpg.*` | 1 instance, 10Gi, backups required | `instances`, `imageName`, `storage`, `walStorage`, `resources`, `affinity`, `enablePDB`, `parameters`, `bootstrap`, `externalClusters`, `backups.*`, `podMonitor.*`, `networkPolicy.*` |
 | `database.bundled.*` | Postgres 16 by digest, TLS required, backups on | `auth.existingSecret`, `tls.existingSecret` or `tls.certManager.issuerRef`, `allowPlaintextInNamespace`, `persistence.*`, `parameters`, `resources`, `backups.*` (`schedule`, `keep`, `persistence`, `restore.file`) |
 | `postgres.*`, `externalDatabase.*` | | Deprecated aliases (see Database) |
-| `memoryStore.maxBytes` | `100000000` | Memory store only: heap budget for workspace data (`LANGSTROTH_RELAY_MAX_STORE_BYTES`); writes past it get 507 |
+| `memoryStore.maxBytes` | `100000000` | No database: budget for workspace data (`LANGSTROTH_RELAY_MAX_STORE_BYTES`; heap bytes in memory, room plus attachment bytes in SQLite); writes past it get 507 |
 | `contacts.enabled` | `true` | `/v1/contacts/*` (contact records + sealed drop boxes); `false` renders `LANGSTROTH_RELAY_CONTACTS=off` (404) |
 | `contacts.*` (`maxRecordBytes`, `maxDropBytes`, `ttlDays`, `dropMaxRows`, `dropMaxBoxBytes`, `dropRetentionDays`, `reclaimHoldDays`, `maxContacts`, `dropRate`/`dropBurst`, `dropCidRate`/`dropCidBurst`, `writeRate`/`writeBurst`, `createRate`/`createBurst`) | `null` (binary defaults) | Contact size caps, TTL, drop-box bounds and rate limits; each maps to a `LANGSTROTH_RELAY_CONTACT*` variable (see the relay docs/reference.md). Rate limiters are per pod |
 | `blobs.enabled` | `true` | Blob channel for encrypted attachments (`/v1/workspaces/{id}/blobs`); `false` renders `LANGSTROTH_RELAY_BLOBS=off` (404) |
@@ -362,7 +364,8 @@ maps to `external`.
 | `limits.*` (`roomMaxBytes`, `roomMaxEnvelopes`, `totalRoomBytes`, `maxRoomsPerClient`, `roomRetentionDays`, `ipRate`/`ipBurst`, `roomRate`/`roomBurst`, `tunnelPushRate`/`tunnelPushBurst`/`tunnelPushPerDay`, `metricsMaxTenants`) | `null` (off) | Room quotas (507), request rates (429 with `Retry-After`), idle-room retention and tunnel push limits; each maps to a `LANGSTROTH_RELAY_*` variable (relay docs/reference.md, "Community limits"). Rate limiters are per pod |
 | `tenancy.existingSecret` / `tenancy.key` | `""` / `tenancy.json` | Tenancy on: a Secret holding the tenancy JSON (`docs/tenancy.md`), mounted as a file into every relay pod and read through `LANGSTROTH_RELAY_TENANCY_FILE`. `config.env` keys `LANGSTROTH_RELAY_TENANCY*` are refused |
 | `githubRoutes` | `false` | Deprecated GitHub social routes for older clients (`LANGSTROTH_RELAY_GITHUB_ROUTES=on`); removed in relay v0.4 |
-| `persistence.enabled` | `false` | Memory-store snapshot PVC (`single` only) |
+| `persistence.enabled` | `false` | SQLite data directory on a ReadWriteOnce PVC (`single` only, no database); off: memory store, lost on restart |
+| `persistence.size` / `persistence.backupKeep` | `2Gi` / `6` | The PVC holds `relay.db` (attachments included), its WAL and `backups/`; each backup is a full copy, first written uncompressed. Size it at about (`backupKeep` + 2) x `memoryStore.maxBytes`: the chart refuses less. `backupKeep` renders `LANGSTROTH_RELAY_BACKUP_KEEP` (`config.env` wins). Growing an existing claim needs a StorageClass with `allowVolumeExpansion` |
 | `config.env` | `{}` | Plain `LANGSTROTH_RELAY_*` settings (membership mode, retention, ...) |
 | `config.existingSecret` | empty | Secret-valued settings, one key per setting name (`LANGSTROTH_RELAY_ACCESS_TOKENS`, `LANGSTROTH_RELAY_METRICS_TOKEN`, `LANGSTROTH_RELAY_TOKEN_PUBKEY`, ...), mounted 0400 as a directory the relay reads (`LANGSTROTH_RELAY_SECRETS_DIR`); never env |
 | `clientIP.trustedProxies` / `clientIP.header` / `allowSharedBucket` | empty, `X-Forwarded-For`, off | Exact addresses of the ingress or LB whose forwarding header names the client (never the whole pod CIDR; see Scaling) |
@@ -378,7 +381,7 @@ replica, autoscaling or a PDB, `split` without a database, the database
 settings above (no operator API, no TLS, no backups without acknowledgment,
 an unpinned bundled image, an external CIDR that is too broad or contains a
 metadata address),
-a snapshot PVC with a database or with `split`, `allowlist` without hosts. It
+a persistence PVC with a database or with `split`, `allowlist` without hosts. It
 also refuses APNs settings outside `tunnel.apns.*` and FCM settings outside `tunnel.fcm.*`.
 
 ## Security

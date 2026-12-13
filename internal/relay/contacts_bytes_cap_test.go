@@ -14,10 +14,16 @@ import (
 // (507), while an existing record can still be refreshed.
 func TestPostgresContactBytesCap(t *testing.T) {
 	ps := pgStore(t)
-	ctx := context.Background()
-	if _, err := ps.pool.Exec(ctx, `TRUNCATE relay_contacts, relay_contact_drop`); err != nil {
+	if _, err := ps.pool.Exec(context.Background(), `TRUNCATE relay_contacts, relay_contact_drop`); err != nil {
 		t.Fatal(err)
 	}
+	contactBytesCap(t, ps)
+}
+
+func TestSQLiteContactBytesCap(t *testing.T) { contactBytesCap(t, sqliteTestStore(t)) }
+
+func contactBytesCap(t *testing.T, ps ContactStore) {
+	ctx := context.Background()
 	lim := ContactLimits{MaxBytes: 100}
 	kh := sha256hex(newWriteKey())
 	cid := newCID()

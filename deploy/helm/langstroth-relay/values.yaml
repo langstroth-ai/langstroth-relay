@@ -24,7 +24,7 @@ fullnameOverride: ""
 #         Recreate). Requires Postgres, since both read and write the same
 #         store.
 # single: one Deployment serving every route, exactly one replica, Recreate.
-#         The only topology that works with the in-memory store.
+#         The only topology without a database (SQLite on a PVC, or memory).
 topology: auto
 
 tunnel:
@@ -288,10 +288,11 @@ postgres:
 # true whenever a database is configured.
 requireDatabase: null
 
-# Memory store only (no database): cap on workspace bytes held in the heap
-# (LANGSTROTH_RELAY_MAX_STORE_BYTES). Writes past it get 507 instead of the pod
-# being OOM-killed (and, with a snapshot, reloading the same data on restart).
-# Keep it well under singlePod.resources.limits.memory. 0 = unbounded.
+# No database: cap on stored workspace bytes (LANGSTROTH_RELAY_MAX_STORE_BYTES).
+# In memory: bytes held in the heap, so writes past it get 507 instead of the
+# pod being OOM-killed; keep it well under singlePod.resources.limits.memory.
+# SQLite (persistence.enabled): room plus attachment bytes; persistence.size
+# must hold about (persistence.backupKeep + 2) times it. 0 = unbounded.
 memoryStore:
   maxBytes: 100000000
 
@@ -380,10 +381,23 @@ tenancy:
 # LANGSTROTH_RELAY_GITHUB_ROUTES.
 githubRoutes: false
 
-# Memory-store snapshot (topology=single, no database). For kind/k3d only.
+# No database (topology=single): keep state in SQLite (relay.db, with
+# hourly backups in backups/) on a ReadWriteOnce PVC mounted at mountPath
+# (LANGSTROTH_RELAY_DATA_DIR). Off: the relay runs on the memory store
+# (LANGSTROTH_RELAY_STORE=memory) and loses everything when the pod
+# restarts. A relay-state.json left on the PVC by an older relay is imported
+# once at the first start. Postgres (database.mode) to share state.
 persistence:
   enabled: false
-  size: 256Mi
+  # The volume holds relay.db (attachments included), its WAL and backups/.
+  # Each backup is a full compressed copy (attachment ciphertext barely
+  # compresses) and is first written uncompressed, so size it at about
+  # (backupKeep + 2) x memoryStore.maxBytes; the chart refuses less. Growing
+  # an existing claim needs a StorageClass with allowVolumeExpansion.
+  size: 2Gi
+  # Backups kept in backups/ (LANGSTROTH_RELAY_BACKUP_KEEP; a relay outside
+  # the chart keeps 24). config.env.LANGSTROTH_RELAY_BACKUP_KEEP wins.
+  backupKeep: 6
   storageClass: ""
   mountPath: /data
 

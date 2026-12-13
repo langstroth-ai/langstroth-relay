@@ -12,7 +12,7 @@ Additive: `/v1` and `hrt1` formats for existing routes are unchanged.
   `/v1/health`.
 - **`POST /v1/workspaces/{id}/envelopes:batch`.** Up to 100 envelopes with
   per-item idempotency keys in one request, stored in one transaction
-  (Postgres) or under one lock (memory store): all new items or none. Each
+  (SQLite, Postgres) or under one lock (memory store): all new items or none. Each
   item is checked and charged like a single push, so dedup, rates and
   quotas are the same either way.
 - **`NewStoreEntitlementVerifier`.** A store-backed access verifier with a
@@ -21,9 +21,31 @@ Additive: `/v1` and `hrt1` formats for existing routes are unchanged.
 
 ### Changed
 
+- **The data directory is an embedded SQLite database.**
+  `LANGSTROTH_RELAY_DATA_DIR` now selects `relay.db` (attachments included);
+  a `relay-state.json` snapshot found there is imported once at startup and
+  renamed to `relay-state.json.imported`, and backups are `.db.gz`. The
+  memory store runs only with `LANGSTROTH_RELAY_STORE=memory`. Postgres
+  relays are unchanged.
+- **Chart: SQLite on the PVC.** `persistence.enabled` now keeps `relay.db`
+  and its backups on the claim. `persistence.size` defaults to `2Gi` (was
+  `256Mi`) and `persistence.backupKeep` (new, `6`) sets how many backups
+  stay; the chart refuses a claim smaller than about (`backupKeep` + 2) x
+  `memoryStore.maxBytes`. Growing an existing claim needs a StorageClass
+  with `allowVolumeExpansion`, or pin the old size and lower
+  `memoryStore.maxBytes`.
+- **Rollback (data-directory relays):** the previous release can't read
+  `relay.db` or `.db.gz` backups, so don't just pin it again: it would
+  restore the newest pre-upgrade `.json.gz` backup or start empty. Stop the
+  relay, move `relay.db` and its `-wal` and `-shm` files aside, rename
+  `relay-state.json.imported` back to `relay-state.json` (and
+  `blobs.imported` to `blobs`), then start the previous release; everything
+  written since the upgrade is lost, including revocations. Postgres relays
+  roll back by pinning the previous version, as before.
 - A workspace read verifies the access token once per request, not twice.
-- The memory store rewrites its snapshot only when the state changed since
-  the last write, instead of every 5 s.
+- A memory store with a snapshot (`NewMemoryStoreWithPersistence`, for
+  embedders) rewrites it only when the state changed since the last write,
+  instead of every 5 s.
 
 ## v0.6.0
 

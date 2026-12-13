@@ -15,6 +15,18 @@ func NewMemoryStoreWithPersistence(dataDir string) Store {
 	return newMemoryStoreWithPersistence(dataDir)
 }
 
+// NewSQLiteStore returns a Store backed by an embedded SQLite database at
+// dataDir/relay.db (created and migrated as needed), importing a memory-store
+// snapshot (relay-state.json) found there into an empty database. One
+// process per data dir: it holds dataDir/relay.lock while open.
+func NewSQLiteStore(ctx context.Context, dataDir string) (Store, error) {
+	s, err := openSQLiteStore(ctx, dataDir)
+	if err != nil {
+		return nil, err // not a typed nil inside a non-nil Store
+	}
+	return s, nil
+}
+
 // NewPostgresStore returns a Store backed by a shared Postgres (DSN), running
 // idempotent migrations on connect. Use for horizontal scaling / HA.
 func NewPostgresStore(ctx context.Context, dsn string) (Store, error) {

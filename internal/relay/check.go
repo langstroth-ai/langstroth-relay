@@ -247,23 +247,28 @@ func runChecks(environ []string, url string) checkReport {
 	}
 
 	// Storage (no connection is made).
-	dsn := getenv("DATABASE_URL")
-	dir := getenv("LANGSTROTH_RELAY_DATA_DIR")
+	kind, kerr := storeKindFromEnv()
 	switch {
-	case envBool("LANGSTROTH_RELAY_REQUIRE_DB") && dsn == "":
+	case envBool("LANGSTROTH_RELAY_REQUIRE_DB") && getenv("DATABASE_URL") == "":
 		add("store", "fail", "LANGSTROTH_RELAY_REQUIRE_DB is set but DATABASE_URL is empty",
 			"set DATABASE_URL (or DATABASE_URL_FILE), or unset LANGSTROTH_RELAY_REQUIRE_DB")
-	case dsn != "":
+	case kerr != nil:
+		add("store", "fail", kerr.Error(),
+			"set LANGSTROTH_RELAY_DATA_DIR (SQLite) or DATABASE_URL (Postgres); see `langstroth-relay help config`")
+	case kind == storePostgres:
 		add("store", "ok", "Postgres (DATABASE_URL set; not contacted by check)", "")
-	case dir != "":
+	case kind == storeSQLite:
+		dir := strings.TrimSpace(getenv("LANGSTROTH_RELAY_DATA_DIR"))
 		if err := dirWritable(dir); err != nil {
-			add("store", "fail", "memory plus snapshot in "+dir+": "+err.Error(),
+			add("store", "fail", "SQLite in "+dir+": "+err.Error(),
 				"create the directory and make it writable by the relay's user")
+		} else if _, err := os.Lstat(filepath.Join(dir, snapshotFile)); err == nil {
+			add("store", "ok", "SQLite in "+filepath.Join(dir, sqliteFile)+"; "+snapshotFile+" is imported at the next start", "")
 		} else {
-			add("store", "ok", "memory plus snapshot in "+filepath.Join(dir, snapshotFile), "")
+			add("store", "ok", "SQLite in "+filepath.Join(dir, sqliteFile), "")
 		}
 	default:
-		add("store", "warn", "memory only: everything is lost on restart",
+		add("store", "warn", "memory only (LANGSTROTH_RELAY_STORE=memory): everything is lost on restart",
 			"set LANGSTROTH_RELAY_DATA_DIR or DATABASE_URL to keep state")
 	}
 

@@ -94,6 +94,7 @@ func tenancyStores(t *testing.T, fn func(t *testing.T, s Store)) {
 		}
 		fn(t, pgStore(t))
 	})
+	t.Run("sqlite", func(t *testing.T) { fn(t, sqliteTestStore(t)) })
 }
 
 func TestTenancyCrossTenantReadsAndWrites(t *testing.T) {

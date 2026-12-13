@@ -67,14 +67,14 @@ COMMANDS
   bootstrap-agent --key HEX --relay URL --room ID --sub ID [flags]
                                       print one command that enrolls a headless agent
   restore [--from NAME|PATH] [--json] with the relay stopped, make a backup the
-                                      data dir's relay-state.json (help backup)
+                                      data dir's state again (help backup)
   help [topic]                        this text, or a topic below; --json: every
                                       command and topic as one ligus.help.v1 document
 
 EXAMPLES
-  langstroth-relay                         # http on 0.0.0.0:8443, memory only
+  LANGSTROTH_RELAY_DATA_DIR=./data langstroth-relay   # http on 0.0.0.0:8443, SQLite in ./data
   curl -fsS http://localhost:8443/v1/health # prints ok
-  LANGSTROTH_RELAY_DATA_DIR=./data langstroth-relay   # keep state across restarts
+  LANGSTROTH_RELAY_STORE=memory langstroth-relay      # throwaway: lost on restart
 
 ENVIRONMENT
   Configuration is environment variables only, named LANGSTROTH_RELAY_* (plus
@@ -89,7 +89,7 @@ ENVIRONMENT
     never the value. LIGUS_RELAY_URL (a Ligus client setting) is exempt.
   - a <NAME>_FILE or a file in LANGSTROTH_RELAY_SECRETS_DIR can't be read or
     is empty (an unreadable secret would otherwise read as unset: an open
-    gate, or the memory store);
+    gate, or the wrong store);
   - LANGSTROTH_RELAY_TOKEN_PUBKEY or _TOKEN_PUBKEY_NEXT is not an Ed25519 key,
     _NEXT is set without the first key, or LANGSTROTH_RELAY_TENANTS is empty,
     lacks LANGSTROTH_RELAY_TOKEN_PUBKEY or lacks WORKSPACE_SCOPE=strict;
@@ -102,11 +102,15 @@ ENVIRONMENT
     is set while LANGSTROTH_RELAY_TUNNEL is off;
   - LANGSTROTH_RELAY_REQUIRE_DB is on without DATABASE_URL, or Postgres can't
     be reached or migrated;
+  - no storage is configured (DATABASE_URL, LANGSTROTH_RELAY_DATA_DIR or
+    LANGSTROTH_RELAY_STORE=memory), LANGSTROTH_RELAY_STORE is anything but
+    memory or is set with one of the others, the SQLite database can't be
+    opened or migrated, or another relay holds the data directory;
   - LANGSTROTH_RELAY_MAILBOXES is not on, off or token, or is token on a
     relay with no access gate;
-  - a LANGSTROTH_RELAY_BACKUP* setting doesn't parse, or relay-state.json is
-    missing or unreadable and there are backups but none passes its checks
-    (help backup).
+  - a LANGSTROTH_RELAY_BACKUP* setting doesn't parse, relay.db is missing
+    and there are backups but none passes its checks, or a relay-state.json
+    from the memory store can't be imported (help backup).
   ` + "`langstroth-relay check`" + ` runs the same checks without serving (it doesn't
   contact Postgres).
 
@@ -223,7 +227,8 @@ to start while one is set (LIGUS_RELAY_URL, a Ligus client setting, is
 exempt). Rename each to LANGSTROTH_RELAY_<same suffix>.
 
 Storage: DATABASE_URL set -> Postgres; else LANGSTROTH_RELAY_DATA_DIR set ->
-memory plus a JSON snapshot; else memory only (lost on restart).
+SQLite (<dir>/relay.db); else LANGSTROTH_RELAY_STORE=memory -> memory only
+(lost on restart); with none of them the relay refuses to start.
 
 Rates are tokens per second per client. A client is the TCP peer, or the
 address a trusted proxy names (LANGSTROTH_RELAY_TRUSTED_PROXIES); IPv6 is
@@ -256,8 +261,8 @@ workspace; it travels inside every invite.
 
 Docker Compose (one Linux host; Compose v2.24 or later)
   Files: deploy/compose/langstroth-relay/ in a checkout. compose.yaml runs the
-  relay with Postgres; compose.standalone.yaml runs the relay alone with a
-  snapshot on a volume. Both publish 127.0.0.1:8443 for a proxy on the host,
+  relay with Postgres; compose.standalone.yaml runs the relay alone with
+  SQLite on a volume. Both publish 127.0.0.1:8443 for a proxy on the host,
   and "--profile tls" adds Caddy for RELAY_DOMAIN (set in .env).
 
     git clone https://github.com/langstroth-ai/langstroth-relay
@@ -302,8 +307,9 @@ Helm (Kubernetes, the published OCI chart)
     kubectl -n langstroth-relay port-forward svc/langstroth-relay 8443:8443 &
     curl -fsS http://127.0.0.1:8443/v1/health
 
-  That is one pod on the memory store (state is lost when the pod restarts).
-  For a team: --set database.mode=bundled, cnpg or external (Postgres; the
+  That is one pod on the memory store (LANGSTROTH_RELAY_STORE=memory; state
+  is lost when the pod restarts). --set persistence.enabled=true keeps it in
+  SQLite on a PVC (one pod). For a team: --set database.mode=bundled, cnpg or external (Postgres; the
   chart then splits sync and tunnel pods and sets
   LANGSTROTH_RELAY_REQUIRE_DB=1), and ingress.* with TLS. Settings go in
   config.env, secrets in a Secret named by config.existingSecret (mounted
@@ -321,7 +327,9 @@ On a PaaS (any platform that runs a container image)
     as the platform's secrets, or as files (X_FILE).
   - Storage: the platform's Postgres in DATABASE_URL with
     LANGSTROTH_RELAY_REQUIRE_DB=1, or a volume with LANGSTROTH_RELAY_DATA_DIR
-    pointing at it.
+    pointing at it (SQLite; a local disk, not a network filesystem). With
+    neither the relay refuses to start (LANGSTROTH_RELAY_STORE=memory for a
+    throwaway relay).
   - Health check: HTTP GET /v1/health.
   - Exactly one instance, always on (no scale-to-zero: tunnels and event
     streams are long-lived). TLS is the platform's edge; set
@@ -444,7 +452,7 @@ forgotten. Long polls: 16 per client and 64 per IPv6 /48 (429
 mailbox_polls); near a mailbox's or the relay's cap they answer at once.
 
 Storage: in the relay process only (like pairing codes), never in the
-snapshot or Postgres. A restart forgets every mailbox and request; members
+database. A restart forgets every mailbox and request; members
 register again when a call answers mailbox_unknown. The Helm chart runs one
 sync process; the tunnel-only pod answers 404 here.
 
@@ -584,30 +592,45 @@ state, tunnel host registrations and push tokens. Devices keep full copies
 of their workspaces and push again to an empty relay, but rosters, tunnel
 registrations and push tokens live only here.
 
-Memory store with LANGSTROTH_RELAY_DATA_DIR: built-in backups (on by default)
-  The state is one file, $LANGSTROTH_RELAY_DATA_DIR/relay-state.json,
-  rewritten atomically (temp file plus rename) every 5 s and on shutdown.
+SQLite store (LANGSTROTH_RELAY_DATA_DIR): built-in backups (on by default)
+  The state is one database, $LANGSTROTH_RELAY_DATA_DIR/relay.db (with its
+  relay.db-wal and relay.db-shm files; copy all three, or none, and only
+  with the relay stopped). Every write is committed before it is answered.
   Every hour (LANGSTROTH_RELAY_BACKUP_INTERVAL) and on shutdown the relay
-  copies it, gzipped, to
-    $LANGSTROTH_RELAY_DATA_DIR/backups/relay-backup-<UTC time>.json.gz
+  takes a consistent copy (SQLite's VACUUM INTO, which doesn't stop writes)
+  and gzips it to
+    $LANGSTROTH_RELAY_DATA_DIR/backups/relay-backup-<UTC time>.db.gz
   (LANGSTROTH_RELAY_BACKUP_DIR to put them elsewhere; directory mode 0700,
-  files 0600) and keeps the newest 24 (LANGSTROTH_RELAY_BACKUP_KEEP). A state
-  that is empty, or the same as the newest backup, is not backed up again, so
-  a wiped or idle relay never rotates good backups away. When the newest
-  backup is older than the interval at startup, the first one comes a minute
-  after start. Backups are ordered by the UTC time in their name; one named
-  more than 10 minutes in the future (a wrong clock) is never restored or
-  rotated, and check warns about it.
+  files 0600) and keeps the newest 24 (LANGSTROTH_RELAY_BACKUP_KEEP). An
+  empty database, or one the same as the newest backup, is not backed up
+  again, so a wiped or idle relay never rotates good backups away. When the
+  newest backup is older than the interval at startup, the first one comes a
+  minute after start. Backups are ordered by the UTC time in their name; one
+  named more than 10 minutes in the future (a wrong clock) is never restored
+  or rotated, and check warns about it.
 
-  At startup, when relay-state.json is missing or unreadable, the relay
-  restores the newest backup that passes its checks and logs "restored state
-  from backup". An unreadable relay-state.json is first moved aside to
-  relay-state.json.unreadable-<time>, never deleted. A relay-state.json that
-  reads is never replaced. When there are backups but none passes its
-  checks, the relay refuses to start (starting empty would leave every
-  roster unclaimed); fix the files, restore one by hand, or set
-  LANGSTROTH_RELAY_BACKUP_RESTORE=off to start empty. With no backups at all
-  it starts empty. LANGSTROTH_RELAY_BACKUP=off turns backups off.
+  At startup, when relay.db is missing, the relay restores the newest backup
+  that passes its checks and logs "restored state from backup". When there
+  are backups but none passes its checks, the relay refuses to start
+  (starting empty would leave every roster unclaimed); fix the files,
+  restore one by hand, or set LANGSTROTH_RELAY_BACKUP_RESTORE=off to start
+  empty. With no backups at all it starts empty. A relay.db that SQLite
+  can't open stops the relay: restore a backup by hand.
+  LANGSTROTH_RELAY_BACKUP=off turns backups off.
+
+  Upgrading from the memory store: a relay-state.json in the data directory
+  is imported into an empty relay.db at the first start, then renamed to
+  relay-state.json.imported (and blobs/ to blobs.imported); keep them until
+  you no longer want to roll back. The previous release can't read relay.db
+  or .db.gz backups: to roll back, stop the relay, move relay.db (and its
+  -wal and -shm files) aside, rename the .imported files back, then start
+  the previous release. Everything written since the upgrade is lost,
+  including revocations; never pin the previous release without these
+  steps (it would restore an old .json.gz backup or start empty). Backups
+  taken before the upgrade
+  (relay-backup-<time>.json.gz) still restore: they are imported the same
+  way. A relay-state.json next to a relay.db that already holds data stops
+  the relay; the message says which to move aside.
 
   A restore goes back in time: everything since that backup is undone,
   including removed members, revoked tunnel hosts and phones, deleted
@@ -615,41 +638,40 @@ Memory store with LANGSTROTH_RELAY_DATA_DIR: built-in backups (on by default)
   removal or revocation made since the backup's time (the log names it).
 
   Restore an older backup by hand:
-    1. Stop the relay. (restore refuses while relay-state.json changed in
-       the last 15 s; it can't tell a relay whose flushes are failing, so
-       make sure the process is gone.)
+    1. Stop the relay. (restore refuses while a relay holds the data
+       directory's relay.lock.)
     2. ls $LANGSTROTH_RELAY_DATA_DIR/backups
-    3. LANGSTROTH_RELAY_DATA_DIR=/data langstroth-relay restore --from relay-backup-20261124T030000Z.json.gz
-       (no --from: the newest). The current relay-state.json moves to
-       relay-state.json.before-restore-<time>.
+    3. LANGSTROTH_RELAY_DATA_DIR=/data langstroth-relay restore --from relay-backup-20261124T030000Z.db.gz
+       (no --from: the newest). The current relay.db (and its -wal and -shm
+       files) moves to relay.db.before-restore-<time>.
     4. Start the relay.
-  A backup is a gzipped relay-state.json, so gunzip -c also works.
+  A .db.gz backup is a gzipped SQLite database: gunzip -c it and open it
+  with sqlite3 to look inside.
 
-  To start over on purpose, stop the relay and remove relay-state.json and
-  the backup directory (or set LANGSTROTH_RELAY_BACKUP_RESTORE=off).
+  To start over on purpose, stop the relay and remove relay.db (with its
+  -wal and -shm files) and the backup directory (or set
+  LANGSTROTH_RELAY_BACKUP_RESTORE=off).
 
   What a restore checks: the file is a regular file (not a symlink) with an
   exact backup name, owned by the relay's user and not writable by group or
   others, in a directory others can't write; it decompresses to at most 4 GiB
   (4 x LANGSTROTH_RELAY_MAX_STORE_BYTES + 256 MiB when that is set); and it
-  parses as a relay snapshot. A backup is as trusted as relay-state.json:
-  whoever can write either controls the relay's rosters, so keep both on
-  storage only the relay's user can write.
+  passes SQLite's integrity check and is a relay database no newer than the
+  relay (or, for a .json.gz, parses as a relay snapshot). A backup is as
+  trusted as relay.db: whoever can write either controls the relay's
+  rosters, so keep both on storage only the relay's user can write.
 
   Limits:
   - Backups sit on the same volume as the data unless
     LANGSTROTH_RELAY_BACKUP_DIR points elsewhere: they survive a damaged or
-    deleted relay-state.json, not the loss of the volume. Copy the backup
-    directory off the host (restic, rclone, a volume snapshot) for that.
-  - Attachment bytes (blobs/) are not in a backup. The snapshot lists each
-    blob with its SHA-256; at load any whose bytes are missing or differ are
-    dropped. Copy blobs/ alongside if attachments matter.
-  - A backup is at most one flush (5 s) behind the live state, plus the
-    interval: changes after the last backup are lost on a restore.
+    deleted relay.db, not the loss of the volume. Copy the backup directory
+    off the host (restic, rclone, a volume snapshot) for that.
+  - Attachments are in the database, so in every backup.
+  - Changes after the last backup are lost on a restore.
   - Disk: up to LANGSTROTH_RELAY_BACKUP_KEEP compressed copies of the state.
-  - Backups hold what relay-state.json holds (token and invite-code hashes,
-    push tokens, rosters; never a workspace key or plaintext). Treat them
-    as secret.
+  - Backups hold what relay.db holds (token and invite-code hashes, push
+    tokens, rosters; never a workspace key or plaintext). Treat them as
+    secret.
 
 Postgres (DATABASE_URL): not covered by the built-in backups
   Back up the database, not the pods: a managed database's point-in-time
@@ -661,8 +683,8 @@ Postgres (DATABASE_URL): not covered by the built-in backups
   chart README). Migrations at startup are additive, so you can roll the
   relay back one release.
 
-Memory only (no DATABASE_URL, no LANGSTROTH_RELAY_DATA_DIR): nothing to back
-up; everything is lost on restart.
+Memory only (LANGSTROTH_RELAY_STORE=memory): nothing to back up; everything
+is lost on restart.
 
 Keep backups apart from the APNs key and the FCM service-account key:
 together they are a push channel to every registered phone. The token issuer's private key (from keygen) is not
@@ -689,8 +711,8 @@ The relay exits at startup with "... names are no longer read: rename ..."
   published image) or empty. Fix the path, mode or fsGroup.
 
 "LANGSTROTH_RELAY_REQUIRE_DB is set but DATABASE_URL is empty"
-  Set DATABASE_URL (or DATABASE_URL_FILE), or unset REQUIRE_DB to allow the
-  memory store.
+  Set DATABASE_URL (or DATABASE_URL_FILE), or unset REQUIRE_DB to allow a
+  local store (SQLite in LANGSTROTH_RELAY_DATA_DIR).
 
 "... is removed" (MAX_ENVELOPES, RETENTION_DAYS)
   Unset it or set it to 0; use LANGSTROTH_RELAY_ROOM_MAX_ENVELOPES or
@@ -720,16 +742,25 @@ GET /v1/health answers 503
   The store is unreachable (Postgres down, wrong URL or credentials).
 
 "no backup could be restored" at startup
-  relay-state.json is missing or unreadable and every backup failed a check
-  (the message says which: owner, mode, size, not a snapshot, named in the
-  future). Fix the files (owned by the relay's user, chmod 600, the
+  relay.db is missing and every backup failed a check
+  (the message says which: owner, mode, size, not a relay database or
+  snapshot, named in the future). Fix the files (owned by the relay's user, chmod 600, the
   directory not writable by others), or restore one by hand with
   "langstroth-relay restore --from PATH", or set
   LANGSTROTH_RELAY_BACKUP_RESTORE=off to start empty.
 
 State is gone after a restart
-  Neither DATABASE_URL nor LANGSTROTH_RELAY_DATA_DIR is set (memory only), or
-  the data directory isn't on a persistent volume.
+  LANGSTROTH_RELAY_STORE=memory is set, or the data directory isn't on a
+  persistent volume.
+
+The relay exits at startup with "no storage configured"
+  Set LANGSTROTH_RELAY_DATA_DIR (SQLite) or DATABASE_URL (Postgres), or
+  LANGSTROTH_RELAY_STORE=memory for a throwaway relay.
+
+The relay exits at startup with "another relay process is using this data
+directory"
+  Two relays share one LANGSTROTH_RELAY_DATA_DIR. Stop the other one, or
+  give each its own directory (several relays sharing state need Postgres).
 
 The phone can't connect through the tunnel
   /v1/tunnel/info answers 404: LANGSTROTH_RELAY_TUNNEL is off. With

@@ -1,5 +1,5 @@
-# Langstroth relay alone, with its built-in store: memory plus a JSON snapshot
-# on a volume, flushed every few seconds and on shutdown. One instance only;
+# Langstroth relay alone, with its built-in store: SQLite (relay.db) on a
+# volume, every write on disk before it is acknowledged. One instance only;
 # for anything a team depends on, prefer compose.yaml (Postgres). Full guide:
 # docs/deploy.md.
 #
@@ -30,7 +30,7 @@ services:
     environment:
       LANGSTROTH_RELAY_DATA_DIR: /data
       LANGSTROTH_RELAY_TRUSTED_PROXIES: ${RELAY_SUBNET:-172.30.53.0/24}
-      # Bound the memory store (bytes); writes past it answer 507.
+      # Bound the stored bytes (rooms plus attachments); writes past it answer 507.
       LANGSTROTH_RELAY_MAX_STORE_BYTES: ${LANGSTROTH_RELAY_MAX_STORE_BYTES:-268435456}
     volumes:
       - relay-data:/data

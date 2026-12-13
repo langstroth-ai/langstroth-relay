@@ -156,23 +156,26 @@ token leaves. The steps go to stdout (they hold the token), notes to stderr.`,
 	},
 	{
 		Name:    "restore",
-		Summary: "with the relay stopped, make a backup the data dir's relay-state.json",
+		Summary: "with the relay stopped, make a backup the data dir's state again",
 		Usage:   []string{"langstroth-relay restore [--from NAME|PATH] [--json | -o json|text]"},
-		Description: `Restores the memory store (LANGSTROTH_RELAY_DATA_DIR) from one of its
-built-in backups. Stop the relay first: restore refuses while
-relay-state.json changed in the last 15 s (a running relay rewrites it every
-5 s and would overwrite the restore on shutdown).
+		Description: `Restores the SQLite store (LANGSTROTH_RELAY_DATA_DIR) from one of its
+built-in backups. Stop the relay first: restore refuses while a relay holds
+the data directory's relay.lock.
 
 Without --from it takes the newest backup in LANGSTROTH_RELAY_BACKUP_DIR
 (default <data dir>/backups). --from takes a backup's file name (looked up
-in that directory; only relay-backup-YYYYMMDDTHHMMSSZ.json.gz names) or a
-path to a backup copied in from elsewhere.
+in that directory; only relay-backup-YYYYMMDDTHHMMSSZ.db.gz or .json.gz
+names) or a path to a backup copied in from elsewhere.
 
 Before anything changes, the backup must be a regular file (not a symlink)
-owned by this user and not writable by group or others, decompress within
-the size bound and parse as a relay snapshot. The current relay-state.json
-is moved aside to relay-state.json.before-restore-<time>, never deleted;
-the new one is written mode 0600.
+owned by this user and not writable by group or others and decompress
+within the size bound. A .db.gz must pass SQLite's integrity check and be a
+relay database no newer than this relay; it becomes relay.db, and the
+current relay.db (with its -wal and -shm files) is moved aside to
+relay.db.before-restore-<time>, never deleted. A .json.gz (a memory-store
+snapshot from before the SQLite store) must parse as a relay snapshot; it
+becomes relay-state.json, the current relay.db is moved aside the same way,
+and the next start imports it.
 
 --json prints one ligus.checks.v1 report (command "restore") on success;
 a failure prints the error shape (with --json a ligus.error.v1 document).
@@ -185,7 +188,7 @@ Postgres relays use the database's own tooling (help backup).`,
 		},
 		Examples: []string{
 			"LANGSTROTH_RELAY_DATA_DIR=/data langstroth-relay restore",
-			"LANGSTROTH_RELAY_DATA_DIR=/data langstroth-relay restore --from relay-backup-20261124T030000Z.json.gz --json",
+			"LANGSTROTH_RELAY_DATA_DIR=/data langstroth-relay restore --from relay-backup-20261124T030000Z.db.gz --json",
 		},
 		Env: []string{
 			"LANGSTROTH_RELAY_DATA_DIR   the data directory to restore into (required)",

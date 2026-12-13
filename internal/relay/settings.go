@@ -28,16 +28,17 @@ var relaySettingGroups = []settingGroup{
 		{"PORT", "unset", "Listen on 0.0.0.0:$PORT (set by Fly, Cloud Run, Heroku and similar). Wins over LANGSTROTH_RELAY_ADDR."},
 		{"LANGSTROTH_RELAY_ADDR", "0.0.0.0:8443", "Listen address (host:port) when PORT is unset."},
 		{"DATABASE_URL", "unset", "Postgres connection URL. Set: the shared Postgres store (survives restarts and machine moves). Wins over LANGSTROTH_RELAY_DATA_DIR."},
-		{"LANGSTROTH_RELAY_DATA_DIR", "unset", "Memory store plus a JSON snapshot (relay-state.json) in this directory, written every 5 s and on shutdown. Unset with no DATABASE_URL: memory only, lost on restart. The Alpine image sets /data."},
-		{"LANGSTROTH_RELAY_REQUIRE_DB", "off", "1/true/yes/on: refuse to start without DATABASE_URL instead of falling back to the memory store."},
+		{"LANGSTROTH_RELAY_DATA_DIR", "unset", "SQLite store: the database relay.db (mode 0600) in this directory (created mode 0700), one relay per directory. A relay-state.json from the memory store found here is imported once into an empty relay.db. The Alpine image sets /data."},
+		{"LANGSTROTH_RELAY_STORE", "unset", "memory: keep everything in memory, lost on restart (throwaway dev and test relays). Refused with DATABASE_URL or LANGSTROTH_RELAY_DATA_DIR. Unset with neither of those: the relay refuses to start."},
+		{"LANGSTROTH_RELAY_REQUIRE_DB", "off", "1/true/yes/on: refuse to start without DATABASE_URL instead of using a local store."},
 		{"LANGSTROTH_RELAY_SECRETS_DIR", "unset", "Directory of one file per setting (file name = variable name). A setting unset in the environment is read from <NAME>_FILE, else from this directory."},
 	}},
-	{"Backups (memory store with LANGSTROTH_RELAY_DATA_DIR; see `langstroth-relay help backup`)", []relaySetting{
-		{"LANGSTROTH_RELAY_BACKUP", "on", "on/off: copy relay-state.json into the backup directory every LANGSTROTH_RELAY_BACKUP_INTERVAL and on shutdown, gzipped, mode 0600. No effect with DATABASE_URL (use the database's own backups). Any other value stops the relay."},
+	{"Backups (SQLite store in LANGSTROTH_RELAY_DATA_DIR; see `langstroth-relay help backup`)", []relaySetting{
+		{"LANGSTROTH_RELAY_BACKUP", "on", "on/off: copy relay.db into the backup directory every LANGSTROTH_RELAY_BACKUP_INTERVAL and on shutdown, gzipped, mode 0600. No effect with DATABASE_URL (use the database's own backups). Any other value stops the relay."},
 		{"LANGSTROTH_RELAY_BACKUP_DIR", "<data dir>/backups", "Where backups go (created mode 0700). Refused when it is a symlink or writable by others."},
 		{"LANGSTROTH_RELAY_BACKUP_INTERVAL", "1h", "How often to take a backup, a Go duration of at least 1m (30m, 1h, 24h). An unchanged or empty state is skipped."},
 		{"LANGSTROTH_RELAY_BACKUP_KEEP", "24", "Backups kept; older ones are deleted (1 to 10000)."},
-		{"LANGSTROTH_RELAY_BACKUP_RESTORE", "on", "on/off: at startup, when relay-state.json is missing or unreadable, restore the newest backup that passes its checks (an unreadable file is moved aside, never deleted); refuse to start when there are backups and none passes. off: start empty."},
+		{"LANGSTROTH_RELAY_BACKUP_RESTORE", "on", "on/off: at startup, when relay.db is missing, restore the newest backup that passes its checks; refuse to start when there are backups and none passes. off: start empty."},
 	}},
 	{"Access", []relaySetting{
 		{"LANGSTROTH_RELAY_TOKEN_PUBKEY", "unset (open relay)", "Ed25519 issuer public key (64 hex chars or base64, from `langstroth-relay keygen`). Set: every /v1 request needs a signed hrt1 token. A key that does not parse stops the relay."},
@@ -60,7 +61,7 @@ var relaySettingGroups = []settingGroup{
 		{"LANGSTROTH_RELAY_INVITE_REQUIRE_FRIEND", "off", "1: account invites reach only existing friends (GitHub routes only)."},
 	}},
 	{"Storage bounds", []relaySetting{
-		{"LANGSTROTH_RELAY_MAX_STORE_BYTES", "0 (unbounded)", "Memory store: workspace bytes held across all workspaces; writes past it get 507. Set it below the memory limit on a relay untrusted clients can reach."},
+		{"LANGSTROTH_RELAY_MAX_STORE_BYTES", "0 (unbounded)", "Memory store: workspace bytes held across all workspaces. SQLite store: room bytes (envelopes and key rotations) plus attachment bytes. Writes past it get 507. Set it below the memory limit or the volume size on a relay untrusted clients can reach."},
 		{"LANGSTROTH_RELAY_MAX_BODY_BYTES", "4194304 (4 MiB)", "Largest JSON request body."},
 		{"LANGSTROTH_RELAY_MAX_LIST_BYTES", "16777216 (16 MiB)", "Bound on one keyring, candidates or presence listing, by stored bytes (0 = unbounded)."},
 		{"LANGSTROTH_RELAY_MAX_KEYRING_PER_WS", "2000", "Key rotations stored per workspace; a new one past it gets 507."},

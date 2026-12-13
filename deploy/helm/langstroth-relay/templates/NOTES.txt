@@ -10,7 +10,11 @@ Langstroth relay ({{ (include "langstroth-relay.topology" .) }} topology, tunnel
 {{- end }}
 {{- if not (include "langstroth-relay.hasDatabase" .) }}
 
-WARNING: no database. State is in memory{{ if .Values.persistence.enabled }} with a snapshot on a PVC{{ end }}; fine for kind/k3d, not for production.
+{{- if .Values.persistence.enabled }}
+No database: state is in SQLite on the PVC (one pod; back it up from the PVC's backups/ directory). Use Postgres to share state between pods.
+{{- else }}
+WARNING: no database and no persistence: state is in memory and lost when the pod restarts; fine for kind/k3d, not for production. persistence.enabled=true keeps it in SQLite on a PVC.
+{{- end }}
 {{- end }}
 {{- $ctx := include "langstroth-relay.dbCtx" . | fromYaml }}
 {{- $_ := set $ctx "root" . }}

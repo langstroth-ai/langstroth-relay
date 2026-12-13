@@ -10,63 +10,65 @@ import (
 )
 
 func TestUserTokenLifecycleMemory(t *testing.T) {
-	ctx := context.Background()
-	s := newMemoryStore()
+	eachStore(t, func(t *testing.T, mk func() Store) {
+		ctx := context.Background()
+		s := mk()
 
-	u, err := s.CreateUser(ctx, "Alice", "alice", 100)
-	if err != nil {
-		t.Fatal(err)
-	}
-	raw, err := GenerateToken()
-	if err != nil {
-		t.Fatal(err)
-	}
-	tok, err := s.IssueToken(ctx, u.ID, "laptop", HashToken(raw), 101)
-	if err != nil {
-		t.Fatal(err)
-	}
+		u, err := s.CreateUser(ctx, "Alice", "alice", 100)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := GenerateToken()
+		if err != nil {
+			t.Fatal(err)
+		}
+		tok, err := s.IssueToken(ctx, u.ID, "laptop", HashToken(raw), 101)
+		if err != nil {
+			t.Fatal(err)
+		}
 
-	// The raw token resolves to the owning user's claims.
-	claims, ok, err := s.ResolveToken(ctx, HashToken(raw), 102)
-	if err != nil || !ok {
-		t.Fatalf("expected token to resolve, got ok=%v err=%v", ok, err)
-	}
-	if claims.Sub != "alice" || claims.Plan != "team" {
-		t.Fatalf("unexpected claims: %+v", claims)
-	}
+		// The raw token resolves to the owning user's claims.
+		claims, ok, err := s.ResolveToken(ctx, HashToken(raw), 102)
+		if err != nil || !ok {
+			t.Fatalf("expected token to resolve, got ok=%v err=%v", ok, err)
+		}
+		if claims.Sub != "alice" || claims.Plan != "team" {
+			t.Fatalf("unexpected claims: %+v", claims)
+		}
 
-	// A wrong token does not resolve.
-	if _, ok, _ := s.ResolveToken(ctx, HashToken("nope"), 103); ok {
-		t.Fatal("bogus token should not resolve")
-	}
+		// A wrong token does not resolve.
+		if _, ok, _ := s.ResolveToken(ctx, HashToken("nope"), 103); ok {
+			t.Fatal("bogus token should not resolve")
+		}
 
-	// Revoking kills it immediately.
-	if err := s.RevokeToken(ctx, tok.ID, 104); err != nil {
-		t.Fatal(err)
-	}
-	if _, ok, _ := s.ResolveToken(ctx, HashToken(raw), 105); ok {
-		t.Fatal("revoked token should not resolve")
-	}
+		// Revoking kills it immediately.
+		if err := s.RevokeToken(ctx, tok.ID, 104); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok, _ := s.ResolveToken(ctx, HashToken(raw), 105); ok {
+			t.Fatal("revoked token should not resolve")
+		}
 
-	// Disabling the user kills their (new) tokens too.
-	raw2, _ := GenerateToken()
-	if _, err := s.IssueToken(ctx, u.ID, "phone", HashToken(raw2), 106); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.SetUserDisabled(ctx, u.ID, true); err != nil {
-		t.Fatal(err)
-	}
-	if _, ok, _ := s.ResolveToken(ctx, HashToken(raw2), 107); ok {
-		t.Fatal("token of disabled user should not resolve")
-	}
+		// Disabling the user kills their (new) tokens too.
+		raw2, _ := GenerateToken()
+		if _, err := s.IssueToken(ctx, u.ID, "phone", HashToken(raw2), 106); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.SetUserDisabled(ctx, u.ID, true); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok, _ := s.ResolveToken(ctx, HashToken(raw2), 107); ok {
+			t.Fatal("token of disabled user should not resolve")
+		}
 
-	// Unknown user / token errors.
-	if _, err := s.IssueToken(ctx, "ghost", "x", "h", 108); err != ErrUserNotFound {
-		t.Fatalf("expected ErrUserNotFound, got %v", err)
-	}
-	if err := s.RevokeToken(ctx, "ghost", 109); err != ErrTokenNotFound {
-		t.Fatalf("expected ErrTokenNotFound, got %v", err)
-	}
+		// Unknown user / token errors.
+		if _, err := s.IssueToken(ctx, "ghost", "x", "h", 108); err != ErrUserNotFound {
+			t.Fatalf("expected ErrUserNotFound, got %v", err)
+		}
+		if err := s.RevokeToken(ctx, "ghost", 109); err != ErrTokenNotFound {
+			t.Fatalf("expected ErrTokenNotFound, got %v", err)
+		}
+	})
 }
 
 func TestStoreEntitlementVerifier(t *testing.T) {

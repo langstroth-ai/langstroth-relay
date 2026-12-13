@@ -27,9 +27,10 @@ type EnvelopeAppendResult struct {
 // EnvelopeBatchStore is implemented by stores that can append several
 // envelopes to one workspace atomically: either every new envelope is stored,
 // with consecutive seqs in item order, or none is and an error is returned.
-// Quotas and the byte budget are checked against the batch as a whole. Both
-// built-in stores implement it; POST /v1/workspaces/{id}/envelopes:batch is
-// served only when the configured Store does.
+// Quotas and the byte budget are checked against the batch as a whole. All
+// built-in stores (memory, SQLite, Postgres) implement it;
+// POST /v1/workspaces/{id}/envelopes:batch is served only when the
+// configured Store does.
 type EnvelopeBatchStore interface {
 	AppendEnvelopes(ctx context.Context, workspace string, items []EnvelopeAppend) ([]EnvelopeAppendResult, error)
 }

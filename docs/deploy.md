@@ -32,8 +32,7 @@ Needs Docker Compose v2.24 or later. Two variants share one `.env`:
 
 - `compose.yaml`: the relay and Postgres 17 (production).
 - `compose.standalone.yaml`: the relay alone, with its built-in store
-  (memory plus a JSON snapshot on a volume). Fine for a small team or a trial;
-  one instance only.
+  (SQLite on a volume). Fine for a small team or a trial; one instance only.
 
 Each publishes the relay on `127.0.0.1:8443` for a reverse proxy on the same
 host, and has an optional Caddy service (`--profile tls`) that gets a
@@ -143,13 +142,15 @@ this repository; configure the platform with:
 
 ## Settings
 
-Required: none. With no settings the relay serves on `0.0.0.0:8443`, open to
-anyone, in memory only (state lost on restart). What most deployments set:
+Required: a store. The relay refuses to start until one of
+`DATABASE_URL`, `LANGSTROTH_RELAY_DATA_DIR` or `LANGSTROTH_RELAY_STORE=memory`
+is set (the container image sets `LANGSTROTH_RELAY_DATA_DIR=/data` itself).
+It then serves on `0.0.0.0:8443`, open to anyone. What most deployments set:
 
 | Setting | Why |
 |---|---|
 | `DATABASE_URL` + `LANGSTROTH_RELAY_REQUIRE_DB=1` | Postgres store; refuse to start without it |
-| or `LANGSTROTH_RELAY_DATA_DIR` (+ `LANGSTROTH_RELAY_MAX_STORE_BYTES`) | memory store with a snapshot on disk, bounded |
+| or `LANGSTROTH_RELAY_DATA_DIR` (+ `LANGSTROTH_RELAY_MAX_STORE_BYTES`) | embedded SQLite store (`relay.db`) on disk, bounded |
 | `LANGSTROTH_RELAY_TRUSTED_PROXIES` | the proxy in front, so rate limits see clients |
 | `LANGSTROTH_RELAY_TOKEN_PUBKEY` (+ `LANGSTROTH_RELAY_WORKSPACE_SCOPE`) | admit only clients with tokens you issue (`langstroth-relay keygen`, `issue`; keep the private key off the relay host) |
 | `LANGSTROTH_RELAY_METRICS_TOKEN` | require a bearer on `/metrics` |
@@ -176,11 +177,25 @@ refuse with `507` and never evict; rates answer `429` with `Retry-After`.
   on. Migrations run at startup under an advisory lock, are additive, and are
   safe behind a transaction-pooling PgBouncer. Use `sslmode=verify-full` when
   the database is on another host.
-- **Memory + snapshot** (`LANGSTROTH_RELAY_DATA_DIR`): everything in memory,
-  written to `relay-state.json` (and attachments to `blobs/`) in that
-  directory every few seconds and on shutdown. Bound it with
-  `LANGSTROTH_RELAY_MAX_STORE_BYTES`.
-- **Memory only** (neither set): for tests. Lost on restart.
+- **SQLite** (`LANGSTROTH_RELAY_DATA_DIR`, no `DATABASE_URL`): an embedded
+  database, `relay.db` (mode `0600`, directory `0700`), attachments
+  included. Every write is committed to disk before it is acknowledged
+  (WAL, `synchronous=FULL`). One relay process per directory: a second one
+  refuses to start (`relay.lock`). Bound it with
+  `LANGSTROTH_RELAY_MAX_STORE_BYTES` (room plus attachment bytes). Keep the
+  directory on a local disk, not NFS or another network filesystem. Backups
+  are full copies, attachments included, and each is first written
+  uncompressed: give the volume about (`LANGSTROTH_RELAY_BACKUP_KEEP` + 2) x
+  `LANGSTROTH_RELAY_MAX_STORE_BYTES` (the chart defaults to 6 backups on a
+  2Gi claim for its 100 MB cap). A backup that wouldn't fit in the free space
+  is skipped and logged rather than written.
+- **Upgrading from the snapshot store:** a relay that finds an older
+  `relay-state.json` (and `blobs/`) next to an empty `relay.db` imports it
+  once at startup and renames them to `relay-state.json.imported` and
+  `blobs.imported`; delete those once the relay runs well. A snapshot next to
+  a database that already holds data stops the relay instead of merging.
+- **Memory only** (`LANGSTROTH_RELAY_STORE=memory`): for tests and
+  throwaway relays. Lost on restart.
 
 Clients keep full copies of their workspaces and push again, so a reset relay
 costs a resync, not data; a backup saves that resync and keeps pairing,
@@ -192,25 +207,28 @@ membership and contact state.
   available), or a dump:
   `docker compose exec -T db pg_dump -U relay -Fc relay > relay-$(date +%F).dump`.
   Restore into an empty database with `pg_restore` before starting the relay.
-- **Snapshot store:** built in and on by default. Every hour
-  (`LANGSTROTH_RELAY_BACKUP_INTERVAL`) and on shutdown the relay copies
-  `relay-state.json`, gzipped and owner-only, to
-  `<data dir>/backups/relay-backup-<UTC time>.json.gz`, keeping the newest 24
-  (`LANGSTROTH_RELAY_BACKUP_KEEP`). When `relay-state.json` is missing or
-  unreadable at startup, the relay restores the newest good backup (an
-  unreadable file is moved aside, never deleted), and refuses to start when
+- **SQLite store:** built in and on by default. Every hour
+  (`LANGSTROTH_RELAY_BACKUP_INTERVAL`) and on shutdown the relay copies the
+  database (`VACUUM INTO`, a consistent copy taken while it serves),
+  gzipped and owner-only, to
+  `<data dir>/backups/relay-backup-<UTC time>.db.gz`, keeping the newest 24
+  (`LANGSTROTH_RELAY_BACKUP_KEEP`); attachments are inside it. An empty
+  database or one unchanged since the newest backup is skipped. When
+  `relay.db` is missing at startup, the relay restores the newest good
+  backup (a `.db.gz` must pass SQLite's integrity check; an older
+  `.json.gz` snapshot backup is imported), and refuses to start when
   backups exist but none passes its checks. A restore undoes everything
   since that backup, including removed members and revocations: repeat
   them afterwards.
   To go back to an older one: stop the relay, then
-  `LANGSTROTH_RELAY_DATA_DIR=/data langstroth-relay restore --from relay-backup-<time>.json.gz`,
-  then start it. `langstroth-relay check` shows the newest backup.
+  `LANGSTROTH_RELAY_DATA_DIR=/data langstroth-relay restore --from relay-backup-<time>.db.gz`,
+  then start it; the current `relay.db` is moved aside, never deleted.
+  `langstroth-relay check` shows the newest backup.
   The backups are on the data volume: to survive losing the host, copy
   `backups/` elsewhere (restic, rclone, a volume snapshot) or set
-  `LANGSTROTH_RELAY_BACKUP_DIR` to another volume. Attachments (`blobs/`)
-  are not in the backups; copy that directory too if they matter. The
-  relay writes every file atomically (temp file and rename), so a copy
-  taken while it runs is consistent per file.
+  `LANGSTROTH_RELAY_BACKUP_DIR` to another volume. Don't copy `relay.db`
+  itself while the relay runs (its `-wal` file holds the newest writes);
+  copy the backups instead.
 - The database (and every snapshot backup) holds push tokens and pairing
   state: keep backups apart from the APNs key and the FCM service-account
   key, readable only by you.
@@ -228,5 +246,24 @@ membership and contact state.
    Expect a few seconds without sync; clients reconnect by themselves.
 4. Check `GET /v1/health`.
 
-Migrations are additive, so you can roll back one release by pinning the
-previous version again.
+With Postgres, migrations are additive, so you can roll back one release by
+pinning the previous version again.
+
+The release that moved the data directory from `relay-state.json` to
+SQLite (`relay.db`) is the exception: the previous release can't read
+`relay.db` or the `.db.gz` backups. Pinning it again on its own is unsafe. It
+finds no `relay-state.json`, restores the newest pre-upgrade `.json.gz`
+backup (bringing back revoked tokens and removed members), or, with no such
+backup, starts empty with every roster unclaimed. To roll back across it
+anyway:
+
+1. Stop the relay.
+2. In the data directory, move `relay.db`, `relay.db-wal` and `relay.db-shm`
+   aside, and rename `relay-state.json.imported` back to `relay-state.json`
+   and `blobs.imported` back to `blobs`.
+3. Pin the previous version and start it.
+
+Everything written since the upgrade is lost, including revocations and
+removed members: repeat them. A relay that started on SQLite with no
+imported snapshot has nothing the previous release can read; don't roll it
+back.

@@ -16,10 +16,10 @@ import (
 // docs/tenancy.md).
 
 // memoryStore is the in-process Store: RWMutex-guarded maps plus an optional
-// JSON snapshot (set persistPath). Zero external dependencies; the self-host
-// default and what the tests run against. It does not share state across
-// processes — that's postgresStore's job (selected by DATABASE_URL), which the
-// Store seam lets drop in with no data migration.
+// JSON snapshot (set persistPath). Zero external dependencies; what most
+// tests run against and what LANGSTROTH_RELAY_STORE=memory serves from. The
+// relay keeps durable state in sqliteStore (LANGSTROTH_RELAY_DATA_DIR) or
+// postgresStore (DATABASE_URL).
 type memoryStore struct {
 	mu          genRWMutex
 	workspaces  map[string]*memWorkspace

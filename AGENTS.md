@@ -23,7 +23,7 @@ usage).
 | Goal | Run | Database | Human input needed |
 |---|---|---|---|
 | Try it / one person, one machine | `deploy/agent/local.sh` (binary) | memory + snapshot in a data dir | none (loopback only) |
-| Try it on a laptop cluster (kind, k3d, OrbStack) | scenario `eval-memory` | memory + snapshot on a PVC | none |
+| Try it on a laptop cluster (kind, k3d, OrbStack) | scenario `eval-memory` | SQLite on a PVC | none |
 | Small team on Kubernetes, no managed Postgres | scenario `team-bundled` | chart's single hardened Postgres pod | exposure (ingress, DNS, TLS) |
 | Team with a managed/existing Postgres | scenario `team-external` | external, `sslmode=verify-full` | DSN file, database CIDRs, exposure |
 | Production-shaped, HA database | scenario `team-cnpg` | CloudNativePG, 3 instances, backups | operator install, backup bucket + credentials, exposure |
@@ -116,7 +116,7 @@ deploy/agent/local.sh verify --data-dir $D --json   # health, /metrics gated, lo
 deploy/agent/local.sh stop   --data-dir $D --json   # data kept
 ```
 
-The data dir holds `relay-state.json` (the store), `secrets/` (mode 700,
+The data dir holds `relay.db` (the SQLite store, with `-wal`/`-shm` files and `relay.lock`), `secrets/` (mode 700,
 read through `LANGSTROTH_RELAY_SECRETS_DIR`) and `run/` (pid, log). Clients use
 `http://127.0.0.1:8443`. A non-loopback `--addr` is refused unless the human
 chose it (`--human-approved-exposure`); put TLS in front. The

@@ -394,6 +394,13 @@ func TestTunnelStore_Postgres(t *testing.T) {
 	if _, err := ps.pool.Exec(ctx, `TRUNCATE relay_tunnel_hosts, relay_tunnel_revocations, relay_tunnel_push_tokens`); err != nil {
 		t.Fatal(err)
 	}
+	tunnelStoreBasics(t, ps)
+}
+
+func TestTunnelStore_SQLite(t *testing.T) { tunnelStoreBasics(t, sqliteTestStore(t)) }
+
+func tunnelStoreBasics(t *testing.T, ps TunnelStore) {
+	ctx := context.Background()
 	_ = ps.UpsertTunnelHost(ctx, TunnelHostRecord{HostID: "h1", Pub: []byte{1}, CreatedAt: 1, LastSeen: 2, Active: true})
 	_ = ps.UpsertTunnelHost(ctx, TunnelHostRecord{HostID: "h1", Pub: []byte{9}, CreatedAt: 9, LastSeen: 3, Active: true})
 	if h, err := ps.TunnelHost(ctx, "h1"); err != nil || h == nil || h.Pub[0] != 1 || h.LastSeen != 3 {
