@@ -310,6 +310,16 @@ func claimsFrom(ctx context.Context) *TokenClaims {
 	return c
 }
 
+// admittedCtxKey marks a request the access gate has already admitted, so a
+// handler-level check (enforceRead) doesn't verify the same token twice. The
+// open policy admits with nil claims, so the claims alone can't say this.
+type admittedCtxKey struct{}
+
+func gateAdmitted(ctx context.Context) bool {
+	ok, _ := ctx.Value(admittedCtxKey{}).(bool)
+	return ok
+}
+
 func nowUnix() int64 { return time.Now().Unix() }
 
 // Handler builds the /v1 router. Everything except /v1/health sits behind the
@@ -321,6 +331,7 @@ func (s *Server) Handler() http.Handler {
 	// Public landing page at the exact root, and the health check.
 	mux.HandleFunc("GET /{$}", s.statusPage)
 	mux.HandleFunc("GET /v1/health", s.health)
+	mux.HandleFunc("GET /v1/capabilities", s.capabilities)
 	mux.HandleFunc("GET /metrics", s.guardMetrics(func(w http.ResponseWriter, r *http.Request) {
 		m.handler(w, r)
 		s.writeLimitMetrics(r.Context(), w)
@@ -329,6 +340,9 @@ func (s *Server) Handler() http.Handler {
 
 	mux.HandleFunc("POST /v1/workspaces/{id}/envelopes", s.scoped(s.postEnvelope))
 	mux.HandleFunc("GET /v1/workspaces/{id}/envelopes", s.scoped(s.listEnvelopes))
+	if _, ok := s.store.(EnvelopeBatchStore); ok {
+		mux.HandleFunc("POST /v1/workspaces/{id}/envelopes:batch", s.scoped(s.postEnvelopeBatch))
+	}
 	mux.HandleFunc("GET /v1/workspaces/{id}/events", s.scoped(s.streamEvents))
 	mux.HandleFunc("POST /v1/workspaces/{id}/candidates", s.scoped(s.publishCandidates))
 	mux.HandleFunc("GET /v1/workspaces/{id}/candidates", s.scoped(s.listCandidates))
@@ -432,7 +446,7 @@ func (s *Server) gate(next http.Handler) http.Handler {
 			}
 			defer release()
 		}
-		if r.URL.Path == "/" || r.URL.Path == "/v1/health" || r.URL.Path == "/metrics" || strings.HasPrefix(r.URL.Path, "/v1/admin/") ||
+		if r.URL.Path == "/" || r.URL.Path == "/v1/health" || r.URL.Path == "/v1/capabilities" || r.URL.Path == "/metrics" || strings.HasPrefix(r.URL.Path, "/v1/admin/") ||
 			strings.HasPrefix(r.URL.Path, "/v1/tunnel/") || strings.HasPrefix(r.URL.Path, "/v1/mailboxes/") || strings.HasPrefix(r.URL.Path, "/v1/link-codes/") || (s.tenancy != nil && (r.URL.Path == "/v1/tenant" || strings.HasPrefix(r.URL.Path, "/v1/tenant/"))) {
 			// The tunnel authenticates hosts and phones itself (signed
 			// challenges + host-signed credentials); a host's registration
@@ -441,7 +455,8 @@ func (s *Server) gate(next http.Handler) http.Handler {
 			// requester has no token, and a member's token is checked there.
 			// Short link codes too (linkcodes.go): resolving one needs no
 			// token, like a put, since the new device has none yet.
-			// The status page, health, and metrics are public; the admin API runs
+			// The status page, health, capabilities and metrics are public
+			// (capabilities is content-free: capabilities.go); the admin API runs
 			// its own AdminAuthorizer (an operator credential, not a relay token).
 			next.ServeHTTP(w, r)
 			return
@@ -460,9 +475,11 @@ func (s *Server) gate(next http.Handler) http.Handler {
 				claims = &c
 			}
 		}
+		ctx := context.WithValue(r.Context(), admittedCtxKey{}, true)
 		if claims != nil {
-			r = r.WithContext(context.WithValue(r.Context(), claimsCtxKey{}, claims))
+			ctx = context.WithValue(ctx, claimsCtxKey{}, claims)
 		}
+		r = r.WithContext(ctx)
 		// Tenancy: the tenant is the verified token's (tenancyVerifier
 		// admitted only a configured tid under one of its keys). Nothing in
 		// the request but the token can name it.
@@ -521,9 +538,13 @@ func (s *Server) enforceRead(w http.ResponseWriter, r *http.Request, workspace s
 	if rateRefused(w, s.readLimiter, clientKey(r), refReadRate, "rate limit exceeded") {
 		return false
 	}
-	if _, ok := s.entitlement.Allow(bearerToken(r), nowUnix()); !ok {
-		http.Error(w, "relay requires a valid access token", http.StatusUnauthorized)
-		return false
+	// The gate verified this request's token already (once per request); only
+	// a request that reached here without the gate is verified again.
+	if !gateAdmitted(r.Context()) {
+		if _, ok := s.entitlement.Allow(bearerToken(r), nowUnix()); !ok {
+			http.Error(w, "relay requires a valid access token", http.StatusUnauthorized)
+			return false
+		}
 	}
 	// ReadGuard seam: nil on the open relay (read-openness unchanged); a downstream
 	// build can enforce membership on reads here, mirroring enforceWrite/WriteGuard.
@@ -613,7 +634,7 @@ func (s *Server) postEnvelope(w http.ResponseWriter, r *http.Request) {
 	// history (P1-6). Content-blind — keyed on the token subject or client
 	// IP, never the body.
 	id := r.PathValue("id")
-	if rateRefused(w, s.wsWriterLimit, id+"|"+writerTag(r.Context(), clientKey(r)), refRoomWriterRate, "workspace write quota exceeded") {
+	if s.writerQuotaRefused(w, r, id, 1) {
 		return
 	}
 	var body json.RawMessage
@@ -647,15 +668,30 @@ func (s *Server) postEnvelope(w http.ResponseWriter, r *http.Request) {
 //
 // The result is opaque to the store — a hash or an id, never event content.
 func dedupKeyFor(r *http.Request, body json.RawMessage) string {
-	k := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
-	if k == "" {
-		k = strings.TrimSpace(r.Header.Get("X-Hive-Event-Id"))
+	k := r.Header.Get("Idempotency-Key")
+	if strings.TrimSpace(k) == "" {
+		k = r.Header.Get("X-Hive-Event-Id")
 	}
+	return dedupKeyWith(r, k, body)
+}
+
+// dedupKeyWith derives the idempotency key from a client-chosen key k (empty
+// = none, hash the body), scoped to the writer exactly as dedupKeyFor does.
+// The batch route passes each item's own key.
+func dedupKeyWith(r *http.Request, k string, body json.RawMessage) string {
+	k = strings.TrimSpace(k)
 	if k != "" {
 		return scopedDedupKey(writerTag(r.Context(), clientKey(r)), k)
 	}
 	sum := sha256.Sum256(body)
 	return "sha256:" + hex.EncodeToString(sum[:])
+}
+
+// writerQuotaRefused charges n envelopes to the per-(workspace, writer)
+// append quota (P1-6), answering 429 when it is spent. Content-blind: keyed
+// on the token subject or client address, never the body.
+func (s *Server) writerQuotaRefused(w http.ResponseWriter, r *http.Request, workspace string, n int) bool {
+	return rateRefusedN(w, s.wsWriterLimit, workspace+"|"+writerTag(r.Context(), clientKey(r)), n, refRoomWriterRate, "workspace write quota exceeded")
 }
 
 // maxDedupKeyLen bounds a stored client-chosen idempotency key. The stored

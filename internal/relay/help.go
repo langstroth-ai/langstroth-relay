@@ -50,7 +50,8 @@ var usageText = `NAME
   holds a workspace key or sees plaintext.
 
   Endpoints: GET / (status page), GET /v1/health ("ok", or 503 when the store
-  is unreachable), GET /metrics (Prometheus; set LANGSTROTH_RELAY_METRICS_TOKEN).
+  is unreachable), GET /v1/capabilities (optional features and limits, no
+  token), GET /metrics (Prometheus; set LANGSTROTH_RELAY_METRICS_TOKEN).
 
 USAGE
   langstroth-relay                    run the server (configured by environment)

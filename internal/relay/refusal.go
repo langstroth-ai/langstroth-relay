@@ -79,7 +79,15 @@ func refuse(w http.ResponseWriter, status int, code, msg string, wait time.Durat
 // rateRefused answers a token-bucket refusal of key by l with 429 and the
 // bucket's wait. ok=true means the request may go on.
 func rateRefused(w http.ResponseWriter, l *ipRateLimiter, key, code, msg string) bool {
-	ok, wait := l.allowWait(key)
+	return rateRefusedN(w, l, key, 1, code, msg)
+}
+
+// rateRefusedN is rateRefused for a request that costs n tokens (a batch).
+func rateRefusedN(w http.ResponseWriter, l *ipRateLimiter, key string, n int, code, msg string) bool {
+	if n <= 0 {
+		return false
+	}
+	ok, wait := l.allowWaitN(key, float64(n))
 	if ok {
 		return false
 	}

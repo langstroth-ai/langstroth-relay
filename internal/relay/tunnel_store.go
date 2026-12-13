@@ -3,7 +3,6 @@ package relay
 import (
 	"context"
 	"errors"
-	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -83,7 +82,7 @@ type tunnelPair struct{ Host, PID string }
 // rides the JSON snapshot); the server also uses a standalone one when the
 // configured Store doesn't implement TunnelStore.
 type memTunnel struct {
-	tmu     sync.RWMutex
+	tmu     genRWMutex
 	tHosts  map[string]*TunnelHostRecord
 	tRevoke map[tunnelPair]int64
 	tPush   map[tunnelPair]tunnelPushRow

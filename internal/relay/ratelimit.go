@@ -42,7 +42,11 @@ func newIPRateLimiter(rate, burst float64) *ipRateLimiter {
 }
 
 // allow consumes one token for key; false means the caller is over the limit.
-func (l *ipRateLimiter) allow(key string) bool {
+func (l *ipRateLimiter) allow(key string) bool { return l.allowN(key, 1) }
+
+// allowN consumes n tokens for key at once, or none: false means the caller
+// is over the limit (a batch costs what its items would cost one by one).
+func (l *ipRateLimiter) allowN(key string, n float64) bool {
 	if l == nil || l.rate <= 0 {
 		return true
 	}
@@ -72,10 +76,10 @@ func (l *ipRateLimiter) allow(key string) bool {
 		b.tokens = l.burst
 	}
 	b.last = now
-	if b.tokens < 1 {
+	if b.tokens < n {
 		return false
 	}
-	b.tokens--
+	b.tokens -= n
 	return true
 }
 
@@ -180,7 +184,13 @@ func (c *keyedConcurrencyLimiter) size() int {
 // allowWait is allow that also reports, when refused, how long until the
 // bucket holds a token again (for Retry-After).
 func (l *ipRateLimiter) allowWait(key string) (bool, time.Duration) {
-	if l.allow(key) {
+	return l.allowWaitN(key, 1)
+}
+
+// allowWaitN is allowN that also reports, when refused, how long until the
+// bucket holds n tokens again.
+func (l *ipRateLimiter) allowWaitN(key string, n float64) (bool, time.Duration) {
+	if l.allowN(key, n) {
 		return true, 0
 	}
 	l.mu.Lock()
@@ -189,5 +199,5 @@ func (l *ipRateLimiter) allowWait(key string) (bool, time.Duration) {
 	if b == nil || l.rate <= 0 {
 		return false, time.Second
 	}
-	return false, time.Duration((1 - b.tokens) / l.rate * float64(time.Second))
+	return false, time.Duration((n - b.tokens) / l.rate * float64(time.Second))
 }
