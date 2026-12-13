@@ -80,11 +80,26 @@ func constantTimeEq(a, b string) bool {
 // (non-revoked, enabled-user) token in the store. Claims carry the owning
 // user as Sub and "team" as the plan claim (a fixed wire value), so a WriteGuard / Hooks can attribute
 // activity to a person — the same shape the per-person env tokens produced.
+//
+// Without a Cache every request costs one store lookup. NewStoreEntitlementVerifier
+// adds a short-lived cache (see EntitlementCache for when a revocation takes
+// effect).
 type StoreEntitlementVerifier struct {
 	Store Store
 	// Now overrides the clock in tests; nil = time.Now.
 	Now func() int64
+	// Cache, when set, remembers admitted tokens for a short time.
+	Cache *EntitlementCache
 }
+
+// NewStoreEntitlementVerifier returns a verifier over store with the default
+// cache (DefaultEntitlementCacheTTL, DefaultEntitlementCacheSize).
+func NewStoreEntitlementVerifier(store Store) StoreEntitlementVerifier {
+	return StoreEntitlementVerifier{Store: store, Cache: NewEntitlementCache(0, 0)}
+}
+
+// InvalidateCache drops the cached admissions (a no-op without a Cache).
+func (v StoreEntitlementVerifier) InvalidateCache() { v.Cache.Invalidate() }
 
 func (v StoreEntitlementVerifier) now() int64 {
 	if v.Now != nil {
@@ -99,10 +114,15 @@ func (v StoreEntitlementVerifier) Allow(token string, nowUnix int64) (*TokenClai
 	if token == "" {
 		return nil, false
 	}
-	claims, ok, err := v.Store.ResolveToken(context.Background(), HashToken(token), nowUnix)
+	hash := HashToken(token)
+	if claims, ok := v.Cache.get(hash, nowUnix); ok {
+		return claims, true
+	}
+	claims, ok, err := v.Store.ResolveToken(context.Background(), hash, nowUnix)
 	if err != nil || !ok {
 		return nil, false
 	}
+	v.Cache.put(hash, claims, nowUnix)
 	return claims, true
 }
 
@@ -250,7 +270,11 @@ func (s *Server) adminSetDisabled(w http.ResponseWriter, r *http.Request) {
 	if !readAdminJSON(w, r, &req, false) {
 		return
 	}
-	if err := s.store.SetUserDisabled(r.Context(), r.PathValue("id"), req.Disabled); err != nil {
+	err := s.store.SetUserDisabled(r.Context(), r.PathValue("id"), req.Disabled)
+	if req.Disabled {
+		s.invalidateEntitlementCache()
+	}
+	if err != nil {
 		status := http.StatusInternalServerError
 		if errors.Is(err, ErrUserNotFound) {
 			status = http.StatusNotFound
@@ -269,7 +293,9 @@ func (s *Server) adminRevokeToken(w http.ResponseWriter, r *http.Request) {
 	if !s.requireAdmin(w, r) {
 		return
 	}
-	if err := s.store.RevokeToken(r.Context(), r.PathValue("id"), nowUnix()); err != nil {
+	err := s.store.RevokeToken(r.Context(), r.PathValue("id"), nowUnix())
+	s.invalidateEntitlementCache()
+	if err != nil {
 		status := http.StatusInternalServerError
 		if errors.Is(err, ErrTokenNotFound) {
 			status = http.StatusNotFound

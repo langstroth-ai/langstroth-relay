@@ -310,6 +310,16 @@ func claimsFrom(ctx context.Context) *TokenClaims {
 	return c
 }
 
+// admittedCtxKey marks a request the access gate has already admitted, so a
+// handler-level check (enforceRead) doesn't verify the same token twice. The
+// open policy admits with nil claims, so the claims alone can't say this.
+type admittedCtxKey struct{}
+
+func gateAdmitted(ctx context.Context) bool {
+	ok, _ := ctx.Value(admittedCtxKey{}).(bool)
+	return ok
+}
+
 func nowUnix() int64 { return time.Now().Unix() }
 
 // Handler builds the /v1 router. Everything except /v1/health sits behind the
@@ -460,9 +470,11 @@ func (s *Server) gate(next http.Handler) http.Handler {
 				claims = &c
 			}
 		}
+		ctx := context.WithValue(r.Context(), admittedCtxKey{}, true)
 		if claims != nil {
-			r = r.WithContext(context.WithValue(r.Context(), claimsCtxKey{}, claims))
+			ctx = context.WithValue(ctx, claimsCtxKey{}, claims)
 		}
+		r = r.WithContext(ctx)
 		// Tenancy: the tenant is the verified token's (tenancyVerifier
 		// admitted only a configured tid under one of its keys). Nothing in
 		// the request but the token can name it.
@@ -521,9 +533,13 @@ func (s *Server) enforceRead(w http.ResponseWriter, r *http.Request, workspace s
 	if rateRefused(w, s.readLimiter, clientKey(r), refReadRate, "rate limit exceeded") {
 		return false
 	}
-	if _, ok := s.entitlement.Allow(bearerToken(r), nowUnix()); !ok {
-		http.Error(w, "relay requires a valid access token", http.StatusUnauthorized)
-		return false
+	// The gate verified this request's token already (once per request); only
+	// a request that reached here without the gate is verified again.
+	if !gateAdmitted(r.Context()) {
+		if _, ok := s.entitlement.Allow(bearerToken(r), nowUnix()); !ok {
+			http.Error(w, "relay requires a valid access token", http.StatusUnauthorized)
+			return false
+		}
 	}
 	// ReadGuard seam: nil on the open relay (read-openness unchanged); a downstream
 	// build can enforce membership on reads here, mirroring enforceWrite/WriteGuard.
