@@ -492,52 +492,101 @@ func nextSeqTx(ctx context.Context, tx *sql.Tx, scope string) (uint64, error) {
 // ── Workspace sync ───────────────────────────────────────────────────────────
 
 func (s *sqliteStore) AppendEnvelope(ctx context.Context, workspace string, body json.RawMessage, dedupKey string) (uint64, error) {
-	var seq uint64
-	fresh := false
+	// A single append is a batch of one, so both routes share one path.
+	res, err := s.AppendEnvelopes(ctx, workspace, []EnvelopeAppend{{Body: body, DedupKey: dedupKey}})
+	if err != nil {
+		return 0, err
+	}
+	return res[0].Seq, nil
+}
+
+// AppendEnvelopes appends a batch in one write transaction: one seq block,
+// one room accounting update (quotas and the byte budget checked against the
+// batch as a whole) and the inserts. A refused batch rolls back entirely.
+func (s *sqliteStore) AppendEnvelopes(ctx context.Context, workspace string, items []EnvelopeAppend) ([]EnvelopeAppendResult, error) {
+	var p batchPlan
+	var last uint64
 	err := s.writeTx(ctx, func(tx *sql.Tx) error {
 		// The dedup lookup runs in the write transaction: writes are
 		// serialized, so a concurrent push of the same key can't slip in
 		// between the lookup and the insert.
-		if dedupKey != "" {
-			var existing int64
-			err := tx.QueryRowContext(ctx,
-				`SELECT seq FROM relay_envelopes WHERE workspace = ?1 AND dedup_key = ?2`,
-				workspace, dedupKey).Scan(&existing)
-			if err == nil {
-				seq = uint64(existing)
-				return nil
+		stored := map[string]uint64{}
+		var keys []any
+		seen := map[string]bool{}
+		for _, it := range items {
+			if it.DedupKey != "" && !seen[it.DedupKey] {
+				seen[it.DedupKey] = true
+				keys = append(keys, it.DedupKey)
 			}
-			if !errors.Is(err, sql.ErrNoRows) {
+		}
+		if len(keys) > 0 {
+			rows, err := tx.QueryContext(ctx,
+				`SELECT dedup_key, seq FROM relay_envelopes WHERE workspace = ?1 AND dedup_key IN (`+inArgs(2, len(keys))+`)`,
+				append([]any{workspace}, keys...)...)
+			if err != nil {
+				return err
+			}
+			for rows.Next() {
+				var k string
+				var seq int64
+				if err := rows.Scan(&k, &seq); err != nil {
+					rows.Close()
+					return err
+				}
+				stored[k] = uint64(seq)
+			}
+			rows.Close()
+			if err := rows.Err(); err != nil {
 				return err
 			}
 		}
-		n, err := nextSeqTx(ctx, tx, "ws:"+workspace)
+		p = planBatch(items, func(k string) (uint64, bool) {
+			seq, ok := stored[k]
+			return seq, ok
+		})
+		if len(p.fresh) == 0 {
+			return nil // all already stored: an idempotent no-op, even when full
+		}
+		n := int64(len(p.fresh))
+		var l int64
+		if err := tx.QueryRowContext(ctx,
+			`INSERT INTO relay_seq (scope, next_seq) VALUES (?1, ?2)
+			 ON CONFLICT (scope) DO UPDATE SET next_seq = relay_seq.next_seq + excluded.next_seq
+			 RETURNING next_seq`, "ws:"+workspace, n).Scan(&l); err != nil {
+			return err
+		}
+		last = uint64(l)
+		if err := s.touchRoomTx(ctx, tx, workspace, p.addBytes, n); err != nil {
+			return err
+		}
+		p.assign(last - uint64(n) + 1)
+		stmt, err := tx.PrepareContext(ctx,
+			`INSERT INTO relay_envelopes (workspace, seq, body, dedup_key, created_at) VALUES (?1, ?2, ?3, ?4, ?5)`)
 		if err != nil {
 			return err
 		}
-		if err := s.touchRoomTx(ctx, tx, workspace, int64(len(body)), 1); err != nil {
-			return err
+		defer stmt.Close()
+		now := time.Now().Unix()
+		for _, i := range p.fresh {
+			var keyArg any // NULL when dedup is disabled, so un-keyed appends never collide
+			if k := items[i].DedupKey; k != "" {
+				keyArg = k
+			}
+			if _, err := stmt.ExecContext(ctx, workspace, int64(p.out[i].Seq), string(items[i].Body), keyArg, now); err != nil {
+				return err
+			}
 		}
-		var keyArg any // NULL when dedup is disabled, so un-keyed appends never collide
-		if dedupKey != "" {
-			keyArg = dedupKey
-		}
-		if _, err := tx.ExecContext(ctx,
-			`INSERT INTO relay_envelopes (workspace, seq, body, dedup_key, created_at) VALUES (?1, ?2, ?3, ?4, ?5)`,
-			workspace, int64(n), string(body), keyArg, time.Now().Unix()); err != nil {
-			return err
-		}
-		seq, fresh = n, true
 		return nil
 	})
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
-	if fresh {
-		s.addTotal(int64(len(body)))
-		s.notify.publish(workspace, seq)
+	if len(p.fresh) > 0 {
+		s.addTotal(p.addBytes)
+		// Wake event streams once with the newest seq; a re-push never does.
+		s.notify.publish(workspace, last)
 	}
-	return seq, nil
+	return p.out, nil
 }
 
 // PruneInbox bounds the account-inbox table: rows older than maxAge, and all

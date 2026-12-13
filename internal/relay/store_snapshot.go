@@ -354,11 +354,27 @@ func cloneMembers(m map[string]*MemberRow) map[string]*MemberRow {
 
 // flushSnapshot atomically writes the current state to the snapshot file
 // (write-to-temp + rename, so a crash mid-write can't corrupt it). No-op when
-// persistence isn't enabled.
+// persistence isn't enabled, or when nothing changed since the last write
+// (see stateGen).
 func (s *memoryStore) flushSnapshot() error {
 	if s.persistPath == "" {
 		return nil
 	}
+	s.flushMu.Lock()
+	defer s.flushMu.Unlock()
+	gen := s.stateGen()
+	if s.flushed && gen == s.flushedGen {
+		return nil
+	}
+	if err := s.writeSnapshot(); err != nil {
+		return err
+	}
+	s.flushedGen, s.flushed = gen, true
+	return nil
+}
+
+// writeSnapshot writes the snapshot file unconditionally. Caller holds flushMu.
+func (s *memoryStore) writeSnapshot() error {
 	if parent := filepath.Dir(s.persistPath); parent != "" {
 		// Owner-only: the snapshot holds token and invite-code hashes, user
 		// records, APNs device tokens and rosters.

@@ -200,3 +200,53 @@ func TestSQLiteBodiesByteExact(t *testing.T) {
 		}
 	}
 }
+
+// A batch wakes event streams once, with its newest seq; a batch of only
+// duplicates wakes nobody.
+func TestSQLiteBatchNotifiesOnceWithNewestSeq(t *testing.T) {
+	s := sqliteTestStore(t)
+	ctx := context.Background()
+	ch, cancel := s.subscribeWorkspace("w")
+	defer cancel()
+	items := []EnvelopeAppend{{Body: raw(`1`), DedupKey: "a"}, {Body: raw(`2`), DedupKey: "b"}, {Body: raw(`3`)}}
+	if _, err := s.AppendEnvelopes(ctx, "w", items); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case seq := <-ch:
+		if seq != 3 {
+			t.Fatalf("woken with seq %d, want 3", seq)
+		}
+	default:
+		t.Fatal("batch did not wake the stream")
+	}
+	if _, err := s.AppendEnvelopes(ctx, "w", items[:2]); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case seq := <-ch:
+		t.Fatalf("an all-duplicate batch woke the stream (seq %d)", seq)
+	default:
+	}
+	if n, _ := s.latestSeq(ctx, "w"); n != 3 {
+		t.Fatalf("latest seq %d, want 3", n)
+	}
+}
+
+// The byte budget is charged once for the batch's new bytes, and a batch
+// past it is refused whole.
+func TestSQLiteBatchRespectsStoreBudget(t *testing.T) {
+	s := sqliteTestStore(t)
+	s.maxStoreBytes = 10
+	ctx := context.Background()
+	_, err := s.AppendEnvelopes(ctx, "w", []EnvelopeAppend{{Body: raw(`"aaaa"`)}, {Body: raw(`"bbbb"`)}}) // 12 bytes
+	if !errors.Is(err, ErrStoreFull) {
+		t.Fatalf("over budget: %v", err)
+	}
+	if rows, _ := s.EnvelopesAfter(ctx, "w", 0); len(rows) != 0 {
+		t.Fatalf("refused batch stored %d envelopes", len(rows))
+	}
+	if _, err := s.AppendEnvelopes(ctx, "w", []EnvelopeAppend{{Body: raw(`"aaa"`)}, {Body: raw(`"bbb"`)}}); err != nil { // 10 bytes
+		t.Fatalf("within budget: %v", err)
+	}
+}

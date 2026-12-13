@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+Additive: `/v1` and `hrt1` formats for existing routes are unchanged.
+
+### Added
+
+- **`GET /v1/capabilities`.** A content-free description of the optional
+  features this relay serves (event stream types, batch push, how streams
+  are notified) and its paging, body and batch limits. Needs no token, like
+  `/v1/health`.
+- **`POST /v1/workspaces/{id}/envelopes:batch`.** Up to 100 envelopes with
+  per-item idempotency keys in one request, stored in one transaction
+  (SQLite, Postgres) or under one lock (memory store): all new items or none. Each
+  item is checked and charged like a single push, so dedup, rates and
+  quotas are the same either way.
+- **`NewStoreEntitlementVerifier`.** A store-backed access verifier with a
+  bounded 30 s cache of admitted tokens. Revoking through the same relay's
+  admin API applies at once; other replicas follow within 30 s.
+
 ### Changed
 
 - **The data directory is an embedded SQLite database.**
@@ -25,6 +42,10 @@
   `blobs.imported` to `blobs`), then start the previous release; everything
   written since the upgrade is lost, including revocations. Postgres relays
   roll back by pinning the previous version, as before.
+- A workspace read verifies the access token once per request, not twice.
+- A memory store with a snapshot (`NewMemoryStoreWithPersistence`, for
+  embedders) rewrites it only when the state changed since the last write,
+  instead of every 5 s.
 
 ## v0.6.0
 

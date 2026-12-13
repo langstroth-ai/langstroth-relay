@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"sort"
-	"sync"
 	"time"
 )
 
@@ -244,7 +243,7 @@ type ContactStore interface {
 // memContacts is the in-process ContactStore. memoryStore embeds it (its state
 // rides the JSON snapshot); the server uses a standalone one only in tests.
 type memContacts struct {
-	cmu      sync.Mutex
+	cmu      genMutex
 	contacts map[string]*memContact
 	held     int // stripped (reclaim hold) entries in contacts
 	// reserve charges bytes against the owning store's byte budget (nil = no
@@ -553,7 +552,9 @@ type contactDropSnap struct {
 }
 
 func (m *memContacts) toContactSnap() map[string]contactSnap {
-	m.cmu.Lock()
+	// Read-only: take the plain mutex so building a snapshot doesn't count
+	// as a change (store_dirty.go).
+	m.cmu.Mutex.Lock()
 	defer m.cmu.Unlock()
 	if len(m.contacts) == 0 {
 		return nil

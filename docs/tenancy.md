@@ -77,7 +77,7 @@ refusal in `hive_relay_limit_rejections_total{limit}`.
 | `LANGSTROTH_RELAY_MAX_STORE_BYTES` | unchanged: memory store (every workspace byte) and SQLite store (room plus attachment bytes); not Postgres | 507 `store_bytes` |
 | `LANGSTROTH_RELAY_ROOM_RETENTION_DAYS` | delete a room idle for N days (above) | none |
 | `LANGSTROTH_RELAY_IP_RATE` / `_BURST` | every request per client address (IPv6 /64), before authentication | 429 `ip_rate` |
-| `LANGSTROTH_RELAY_ROOM_RATE` / `_BURST` | every request to one room, all clients together | 429 `room_rate` |
+| `LANGSTROTH_RELAY_ROOM_RATE` / `_BURST` | every request to one room, all clients together (a batch push of up to 100 envelopes is one request) | 429 `room_rate` |
 | `LANGSTROTH_RELAY_MAX_ROOMS_PER_CLIENT` | rooms a client may create: the token subject (tenant-qualified), else the address | 429 `client_rooms` |
 | `LANGSTROTH_RELAY_TUNNEL_PUSH_RATE` / `_BURST` / `_PER_DAY` | pushes per tunnel host (were fixed at 1/s, 5, 2000) | ack `rate_limited` |
 
@@ -208,7 +208,7 @@ limit (the relay-wide limits above still apply).
 | `max_bytes` | stored bytes across the tenant's rooms | 507 `tenant_bytes` |
 | `max_rooms` | rooms the tenant holds | 507 `tenant_rooms` |
 | `room_max_bytes`, `room_max_envelopes` | per-room quotas for this tenant (instead of the relay-wide ones) | 507 |
-| `rate` / `burst` | every request from the tenant | 429 `tenant_rate` |
+| `rate` / `burst` | every request from the tenant (a batch push is one request) | 429 `tenant_rate` |
 | `max_pairings` | live pairing codes | 503 |
 | `max_hosts` | registered tunnel hosts | registration refused |
 | `push_per_day` | tunnel pushes across the tenant's hosts | ack `rate_limited` |
