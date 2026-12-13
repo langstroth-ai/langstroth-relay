@@ -23,13 +23,13 @@ public key and (on the tunnel pod) the APNs and FCM push keys.
 
 ## Topologies
 
-The relay keeps some state in process (live tunnel control connections, SSE
-fan-out, short pairing codes, rate limiters), so the chart runs the same image
-in two shapes:
+The relay keeps some state in process (live tunnel control connections, short
+pairing codes, approval mailboxes, link codes, rate limiters), so the chart
+runs the same image in two shapes:
 
 | `topology` | Renders | Store |
 |---|---|---|
-| `split` | `<release>-sync` Deployment (every route except `/v1/tunnel/*`, `LANGSTROTH_RELAY_TUNNEL=off`, exactly one replica in 2.0, `Recreate`) and `<release>-tunnel` Deployment (`/v1/tunnel/*`, exactly one replica, `strategy: Recreate`) | Postgres (required) |
+| `split` | `<release>-sync` Deployment (every route except `/v1/tunnel/*`, `LANGSTROTH_RELAY_TUNNEL=off`; one replica with `Recreate`, or `sync.replicas` with a rolling update plus a `<release>-pairing` Deployment, see Scaling) and `<release>-tunnel` Deployment (`/v1/tunnel/*`, exactly one replica, `strategy: Recreate`) | Postgres (required) |
 | `single` | one Deployment, every route, one replica, `Recreate` | Postgres, SQLite on a PVC (`persistence.enabled`), or memory |
 | `auto` (default) | `split` when a database is configured, else `single` | |
 
@@ -136,7 +136,9 @@ Migrations run in one transaction under a transaction-scoped advisory lock,
 in every mode (see Backups and upgrades). This was verified against a
 CloudNativePG cluster and through its PgBouncer `Pooler` in transaction mode
 (`TestPG_MigrationLeavesNoLockBehindAPooler`). The chart does not render a
-`Pooler`: one replica of relay-sync needs none.
+`Pooler`. With several relay-sync replicas behind a transaction-mode
+pooler, event wake-ups between replicas need a direct connection for
+`LISTEN` (Scaling).
 
 ### `external`
 
@@ -348,7 +350,10 @@ maps to `external`.
 | `tunnel.mode` | `off` | `off`, `open`, `allowlist` (`tunnel.allowedHosts`). `open` admits any host; pair it with a token gate |
 | `tunnel.apns.*` | off | Built-in push sender on the tunnel pod; key file from `existingSecret`, a Secret of its own (the chart refuses `config.existingSecret` or `LANGSTROTH_RELAY_APNS_*` in `config.env`, which reach relay-sync too) |
 | `tunnel.fcm.*` | off | Built-in Android push sender (FCM) on the tunnel pod: `existingSecret` (a Secret of its own) holding the Firebase service-account JSON under `credentialsKey` (default `service-account.json`), `apps` (package names, required), `projectId` (default: the key's). The chart refuses `config.existingSecret` or `LANGSTROTH_RELAY_FCM_*` in `config.env`. Allow egress to `fcm.googleapis.com` and `oauth2.googleapis.com` on 443 |
-| `sync.replicas`, `sync.autoscaling`, `sync.pdb` | 1, off, off | Fixed in 2.0: anything else fails to render (see Scaling) |
+| `sync.replicas` | `1` | relay-sync replicas; above 1 needs a database and `ingress` or `httpRoute`, and adds relay-pairing (see Scaling). The SQLite and memory stores refuse more than 1 |
+| `sync.autoscaling` | off | Not supported: anything else fails to render |
+| `sync.pdb` | off | A PodDisruptionBudget (`maxUnavailable: 1`) for relay-sync; needs `sync.replicas` of 2 or more |
+| `pairingPod.resources` | as relay-sync | relay-pairing's resources (rendered only with `sync.replicas` above 1) |
 | `database.mode` | empty | `external`, `cnpg`, `bundled` or `none`; empty derives it from the deprecated keys, else `none` (see Database) |
 | `database.name` / `user` | `relay` | Database and role (`cnpg` and `bundled`) |
 | `database.skipCapabilityCheck` | `false` | Render `cnpg`, cert-manager or PodMonitor objects without asking the cluster for their API (GitOps) |
@@ -377,7 +382,9 @@ maps to `external`.
 | `networkPolicy.dns.namespaceSelector` / `podSelector` | `kube-system`, `k8s-app: kube-dns` | Where DNS egress may go. Change them if your resolver pods are labeled differently, or DNS stops resolving |
 
 The chart refuses combinations that cannot work: more than one relay-sync
-replica, autoscaling or a PDB, `split` without a database, the database
+replica without a database or without `ingress`/`httpRoute`, or with
+`LANGSTROTH_RELAY_NOTIFY` other than `postgres`; autoscaling; a PDB on one
+replica; `split` without a database, the database
 settings above (no operator API, no TLS, no backups without acknowledgment,
 an unpinned bundled image, an external CIDR that is too broad or contains a
 metadata address),
@@ -409,15 +416,42 @@ also refuses APNs settings outside `tunnel.apns.*` and FCM settings outside `tun
 
 ## Scaling
 
-`relay-sync` runs exactly one replica in 2.0, with `Recreate` (a rolling
-update's surge pod would be a second store for a moment); the chart refuses
-more replicas, an HPA or a PDB. With more than one:
+`relay-sync` runs one replica by default, with `Recreate` (a rolling
+update's surge pod would be a second pairing store for a moment). With a
+database it can run more: set `sync.replicas`. The chart then renders
 
-- short pairing codes (`/v1/pair`) live in one process, so a code created on
-  one replica is unknown to another;
-- SSE nudges fire only on the replica that stored the envelope (clients still
-  poll, so this costs latency, not correctness);
-- rate limits are per process.
+- `sync.replicas` relay-sync pods with a rolling update
+  (`maxSurge: 1`, `maxUnavailable: 0`) and `LANGSTROTH_RELAY_ROUTES=sync`;
+- one `<release>-pairing` pod (`Recreate`, `LANGSTROTH_RELAY_ROUTES=pairing`)
+  and its Service. Short pairing codes (`/v1/pair`), approval mailboxes
+  (`/v1/mailboxes`) and short link codes (`/v1/link-codes`) live in one
+  process, so only this pod serves them; the relay-sync pods answer `404`
+  there rather than hold a second, disconnected copy;
+- Ingress and HTTPRoute rules that send those three paths to relay-pairing.
+  That is why `ingress` or `httpRoute` is required: in-cluster clients that
+  use the Sync URL directly reach only relay-sync, so they pair and admit
+  boxes through the public URL (or keep one replica).
+
+Event streams (`/v1/workspaces/{id}/events`) wake across replicas over
+Postgres `LISTEN/NOTIFY` (`LANGSTROTH_RELAY_NOTIFY=postgres`, the binary's
+default; the chart refuses another value with several replicas).
+`GET /v1/capabilities` on a replica says `"notify":"postgres"` once its
+listener has proven itself. `LISTEN` needs a session connection: through a
+transaction-mode pooler (a CloudNativePG `Pooler`, PgBouncer) it hears
+nothing, the replica logs why and reports `inprocess`, and clients fall back
+to their pull schedule. Give it a direct connection with
+`LANGSTROTH_RELAY_NOTIFY_DATABASE_URL` in `config.existingSecret`.
+
+What stays per pod: rate limits (N replicas admit up to N times each rate),
+the stream caps (`LANGSTROTH_RELAY_MAX_SSE*`), and the cached room and
+contact byte totals, re-read every 10 s (the global caps can overshoot by
+what other replicas write in that window). A token revocation through the
+admin API reaches every replica's token cache over the same `NOTIFY`
+channel. `sync.autoscaling` is not supported; `sync.pdb.enabled` renders a
+PodDisruptionBudget once there are 2 or more replicas.
+
+The SQLite and memory stores stay at one replica: their state belongs to
+one pod, and the chart refuses `sync.replicas` above 1 without a database.
 
 Rate limits key on the connection's remote address. Behind a Kubernetes
 ingress every client shares the proxy's address (and one bucket: ten bad

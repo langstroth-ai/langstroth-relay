@@ -31,16 +31,63 @@ metadata:
     {{- include "langstroth-relay.labels" . | nindent 4 }}
     app.kubernetes.io/component: sync
 spec:
+  {{- if include "langstroth-relay.multiSync" . }}
+  # Several replicas on one Postgres store, woken across pods by
+  # LISTEN/NOTIFY; the in-process pairing state lives on relay-pairing.
+  replicas: {{ mul $replicas (int .Values.sync.replicas) }}
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  {{- else }}
   # One replica, and Recreate: a rolling update would briefly run two
   # pairing-code and rate-limit stores.
   replicas: {{ $replicas }}
   strategy:
     type: Recreate
+  {{- end }}
   selector:
     matchLabels:
       {{- include "langstroth-relay.selectorLabels" (dict "root" . "component" "sync") | nindent 6 }}
   template:
     {{- include "langstroth-relay.podTemplate" (dict "root" . "component" "sync" "tunnelMode" "off" "resources" .Values.sync.resources "withApns" false) | nindent 4 }}
+{{- if include "langstroth-relay.multiSync" . }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $fullname }}-pairing
+  labels:
+    {{- include "langstroth-relay.labels" . | nindent 4 }}
+    app.kubernetes.io/component: pairing
+spec:
+  # Exactly one replica, and Recreate: pairing codes, approval mailboxes and
+  # link codes live in this process.
+  replicas: {{ $replicas }}
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "langstroth-relay.selectorLabels" (dict "root" . "component" "pairing") | nindent 6 }}
+  template:
+    {{- include "langstroth-relay.podTemplate" (dict "root" . "component" "pairing" "tunnelMode" "off" "resources" .Values.pairingPod.resources "withApns" false) | nindent 4 }}
+{{- if .Values.sync.pdb.enabled }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ $fullname }}-sync
+  labels:
+    {{- include "langstroth-relay.labels" . | nindent 4 }}
+    app.kubernetes.io/component: sync
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      {{- include "langstroth-relay.selectorLabels" (dict "root" . "component" "sync") | nindent 6 }}
+{{- end }}
+{{- end }}
 {{- if ne .Values.tunnel.mode "off" }}
 ---
 apiVersion: apps/v1

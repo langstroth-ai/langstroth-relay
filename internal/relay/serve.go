@@ -212,7 +212,10 @@ func storeKindFromEnv() (string, error) {
 
 // storeConfigError is the startup check for the storage settings.
 func storeConfigError() error {
-	_, err := storeKindFromEnv()
+	if _, err := storeKindFromEnv(); err != nil {
+		return err
+	}
+	_, err := notifyModeFromEnv()
 	return err
 }
 

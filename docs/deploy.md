@@ -9,9 +9,12 @@ provider-neutral; every setting is in [reference.md](reference.md).
 
 Three things hold for every deployment:
 
-- **One instance.** Pairing codes, live-push fan-out and rate limits live in
-  the process: run exactly one relay per URL, and replace it rather than
-  rolling it (stop the old one, then start the new one).
+- **One instance.** Pairing codes, approval mailboxes, link codes and rate
+  limits live in the process: run exactly one relay per URL, and replace it
+  rather than rolling it (stop the old one, then start the new one). The
+  one exception is the Helm chart on Postgres, which can run several
+  relay-sync replicas next to one pairing pod
+  ([reference](reference.md#persistence--scaling)).
 - **HTTPS in front.** Ligus clients require `https://`. The relay serves
   plain HTTP; terminate TLS in a reverse proxy or your platform's edge, and
   tell the relay which proxy to trust (`LANGSTROTH_RELAY_TRUSTED_PROXIES`)

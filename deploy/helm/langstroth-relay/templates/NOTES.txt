@@ -7,6 +7,11 @@ Langstroth relay ({{ (include "langstroth-relay.topology" .) }} topology, tunnel
 {{- if ne .Values.tunnel.mode "off" }}
   Tunnel URL (LIGUS_REMOTE_RELAY): http://{{ $fullname }}-tunnel.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.service.port }}
 {{- end }}
+{{- if include "langstroth-relay.multiSync" . }}
+  {{ .Values.sync.replicas }} relay-sync replicas share event wake-ups over Postgres LISTEN/NOTIFY.
+  Pairing, mailboxes and link codes are served by relay-pairing only, through the ingress or HTTPRoute;
+  the Sync URL answers them with 404, so in-cluster clients that pair or admit boxes use the public URL.
+{{- end }}
 {{- end }}
 {{- if not (include "langstroth-relay.hasDatabase" .) }}
 

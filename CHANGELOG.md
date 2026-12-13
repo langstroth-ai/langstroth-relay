@@ -8,8 +8,8 @@ Additive: `/v1` and `hrt1` formats for existing routes are unchanged.
 
 - **`GET /v1/capabilities`.** A content-free description of the optional
   features this relay serves (event stream types, batch push, how streams
-  are notified) and its paging, body and batch limits. Needs no token, like
-  `/v1/health`.
+  are notified: `postgres`, `inprocess` or `none`) and its paging, body and
+  batch limits. Needs no token, like `/v1/health`.
 - **`POST /v1/workspaces/{id}/envelopes:batch`.** Up to 100 envelopes with
   per-item idempotency keys in one request, stored in one transaction
   (SQLite, Postgres) or under one lock (memory store): all new items or none. Each
@@ -18,6 +18,26 @@ Additive: `/v1` and `hrt1` formats for existing routes are unchanged.
 - **`NewStoreEntitlementVerifier`.** A store-backed access verifier with a
   bounded 30 s cache of admitted tokens. Revoking through the same relay's
   admin API applies at once; other replicas follow within 30 s.
+- **Typed event streams.** `GET /v1/workspaces/{id}/events?types=env,presence`
+  adds `event: presence` frames: a device's presence slot changed (with the
+  slot when it is at most 4 KiB), or a device's stream opened or closed
+  (`?device=<id>` names it; that needs write access to the workspace). A
+  stream without `types` is byte for byte what it was, so older clients,
+  which pull on any `data:` line, see no change.
+- **Event fan-out across relays on Postgres.** Relays sharing one database
+  wake each other's event streams over `LISTEN/NOTIFY` (on by default with
+  `DATABASE_URL`; `LANGSTROTH_RELAY_NOTIFY=inprocess` turns it off). The
+  listener proves itself with a probe before `GET /v1/capabilities` reports
+  `"notify":"postgres"`; behind a transaction-pooling PgBouncer, point
+  `LANGSTROTH_RELAY_NOTIFY_DATABASE_URL` at a direct connection. A token
+  revocation through one relay's admin API now reaches the others' caches at
+  once too.
+- **Chart: several relay-sync replicas on Postgres.** `sync.replicas` above 1
+  renders with a database and an ingress or HTTPRoute: the replicas roll,
+  and one new relay-pairing pod serves `/v1/pair`, `/v1/mailboxes` and
+  `/v1/link-codes`, whose state lives in the process
+  (`LANGSTROTH_RELAY_ROUTES=sync` and `=pairing`). `sync.pdb` works from 2
+  replicas. The SQLite and memory stores still refuse more than one.
 
 ### Changed
 

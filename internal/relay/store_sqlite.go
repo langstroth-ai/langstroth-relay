@@ -632,9 +632,7 @@ func (s *sqliteStore) PruneFriendRequests(ctx context.Context, maxAge time.Durat
 	return rowsAffected(res), nil
 }
 
-func (s *sqliteStore) subscribeWorkspace(workspace string) (<-chan uint64, func()) {
-	return s.notify.subscribe(workspace)
-}
+func (s *sqliteStore) notifier() *wsNotifier { return s.notify }
 
 func (s *sqliteStore) latestSeq(ctx context.Context, workspace string) (uint64, error) {
 	var seq int64
@@ -701,46 +699,55 @@ func (s *sqliteStore) EnvelopesPage(ctx context.Context, workspace string, after
 }
 
 func (s *sqliteStore) PutCandidate(ctx context.Context, workspace, deviceID string, candidate json.RawMessage) error {
-	return s.putDeviceBlob(ctx, "relay_candidates", workspace, deviceID, candidate)
+	_, err := s.putDeviceBlob(ctx, "relay_candidates", workspace, deviceID, candidate)
+	return err
 }
 
 func (s *sqliteStore) PutPresence(ctx context.Context, workspace, deviceID string, presence json.RawMessage) error {
-	return s.putDeviceBlob(ctx, "relay_presence", workspace, deviceID, presence)
+	changed, err := s.putDeviceBlob(ctx, "relay_presence", workspace, deviceID, presence)
+	if err == nil && changed {
+		s.notify.publishPresence(workspace, presenceEvent{DeviceID: deviceID, State: presenceUpdated, Data: presence})
+	}
+	return err
 }
 
 // putDeviceBlob upserts a candidate or presence blob, creating the room on
 // its first write. A new device in a workspace at its device cap evicts the
 // oldest other entry first (blobs are ephemeral rendezvous state: a live
 // device re-publishes), as the memory store does. table is one of the two
-// constant table names above.
-func (s *sqliteStore) putDeviceBlob(ctx context.Context, table, workspace, deviceID string, blob json.RawMessage) error {
-	return s.writeTx(ctx, func(tx *sql.Tx) error {
+// constant table names above. changed reports whether the stored blob differs
+// from the one there before (or there was none).
+func (s *sqliteStore) putDeviceBlob(ctx context.Context, table, workspace, deviceID string, blob json.RawMessage) (changed bool, err error) {
+	err = s.writeTx(ctx, func(tx *sql.Tx) error {
 		if err := s.touchRoomTx(ctx, tx, workspace, 0, 0); err != nil {
 			return err
 		}
-		if s.maxDeviceBlobsPerWS > 0 {
-			var exists bool
-			if err := tx.QueryRowContext(ctx,
-				`SELECT EXISTS (SELECT 1 FROM `+table+` WHERE workspace = ?1 AND device_id = ?2)`,
-				workspace, deviceID).Scan(&exists); err != nil {
+		var old sql.NullString
+		if err := tx.QueryRowContext(ctx,
+			`SELECT blob FROM `+table+` WHERE workspace = ?1 AND device_id = ?2`,
+			workspace, deviceID).Scan(&old); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if !old.Valid && s.maxDeviceBlobsPerWS > 0 {
+			if _, err := tx.ExecContext(ctx,
+				`DELETE FROM `+table+` WHERE rowid IN (
+				   SELECT rowid FROM `+table+` WHERE workspace = ?1 ORDER BY rowid
+				   LIMIT max((SELECT count(*) FROM `+table+` WHERE workspace = ?1) - ?2 + 1, 0))`,
+				workspace, s.maxDeviceBlobsPerWS); err != nil {
 				return err
 			}
-			if !exists {
-				if _, err := tx.ExecContext(ctx,
-					`DELETE FROM `+table+` WHERE rowid IN (
-					   SELECT rowid FROM `+table+` WHERE workspace = ?1 ORDER BY rowid
-					   LIMIT max((SELECT count(*) FROM `+table+` WHERE workspace = ?1) - ?2 + 1, 0))`,
-					workspace, s.maxDeviceBlobsPerWS); err != nil {
-					return err
-				}
-			}
 		}
+		changed = !old.Valid || old.String != string(blob)
 		_, err := tx.ExecContext(ctx,
 			`INSERT INTO `+table+` (workspace, device_id, blob) VALUES (?1, ?2, ?3)
 			 ON CONFLICT (workspace, device_id) DO UPDATE SET blob = excluded.blob`,
 			workspace, deviceID, string(blob))
 		return err
 	})
+	if err != nil {
+		changed = false
+	}
+	return changed, err
 }
 
 func (s *sqliteStore) Candidates(ctx context.Context, workspace string) (map[string]json.RawMessage, error) {

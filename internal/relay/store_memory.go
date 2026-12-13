@@ -1,6 +1,7 @@
 package relay
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -175,11 +176,9 @@ func newMemoryStore() *memoryStore {
 	return s
 }
 
-// subscribeWorkspace / latestSeq satisfy notifyStore, letting the SSE handler
-// wake on appends and greet a new subscriber with the current head seq.
-func (s *memoryStore) subscribeWorkspace(workspace string) (<-chan uint64, func()) {
-	return s.notify.subscribe(workspace)
-}
+// notifier / latestSeq satisfy notifyStore, letting the SSE handler wake on
+// appends and presence changes and greet a new subscriber with the head seq.
+func (s *memoryStore) notifier() *wsNotifier { return s.notify }
 
 func (s *memoryStore) latestSeq(_ context.Context, workspace string) (uint64, error) {
 	s.mu.RLock()
@@ -428,12 +427,21 @@ func (s *memoryStore) Candidates(_ context.Context, workspace string) (map[strin
 
 func (s *memoryStore) PutPresence(ctx context.Context, workspace, deviceID string, presence json.RawMessage) error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	w, err := s.workspaceForWrite(ctx, workspace, 0, 0)
 	if err != nil {
+		s.mu.Unlock()
 		return err
 	}
-	return s.putDeviceBlobLocked(w.presence, deviceID, presence)
+	old, had := w.presence[deviceID]
+	if err := s.putDeviceBlobLocked(w.presence, deviceID, presence); err != nil {
+		s.mu.Unlock()
+		return err
+	}
+	s.mu.Unlock()
+	if !had || !bytes.Equal(old, presence) {
+		s.notify.publishPresence(workspace, presenceEvent{DeviceID: deviceID, State: presenceUpdated, Data: presence})
+	}
+	return nil
 }
 
 func (s *memoryStore) PresenceBlobs(_ context.Context, workspace string) (map[string]json.RawMessage, error) {
