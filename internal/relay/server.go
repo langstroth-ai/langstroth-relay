@@ -331,6 +331,7 @@ func (s *Server) Handler() http.Handler {
 	// Public landing page at the exact root, and the health check.
 	mux.HandleFunc("GET /{$}", s.statusPage)
 	mux.HandleFunc("GET /v1/health", s.health)
+	mux.HandleFunc("GET /v1/capabilities", s.capabilities)
 	mux.HandleFunc("GET /metrics", s.guardMetrics(func(w http.ResponseWriter, r *http.Request) {
 		m.handler(w, r)
 		s.writeLimitMetrics(r.Context(), w)
@@ -445,7 +446,7 @@ func (s *Server) gate(next http.Handler) http.Handler {
 			}
 			defer release()
 		}
-		if r.URL.Path == "/" || r.URL.Path == "/v1/health" || r.URL.Path == "/metrics" || strings.HasPrefix(r.URL.Path, "/v1/admin/") ||
+		if r.URL.Path == "/" || r.URL.Path == "/v1/health" || r.URL.Path == "/v1/capabilities" || r.URL.Path == "/metrics" || strings.HasPrefix(r.URL.Path, "/v1/admin/") ||
 			strings.HasPrefix(r.URL.Path, "/v1/tunnel/") || strings.HasPrefix(r.URL.Path, "/v1/mailboxes/") || strings.HasPrefix(r.URL.Path, "/v1/link-codes/") || (s.tenancy != nil && (r.URL.Path == "/v1/tenant" || strings.HasPrefix(r.URL.Path, "/v1/tenant/"))) {
 			// The tunnel authenticates hosts and phones itself (signed
 			// challenges + host-signed credentials); a host's registration
@@ -454,7 +455,8 @@ func (s *Server) gate(next http.Handler) http.Handler {
 			// requester has no token, and a member's token is checked there.
 			// Short link codes too (linkcodes.go): resolving one needs no
 			// token, like a put, since the new device has none yet.
-			// The status page, health, and metrics are public; the admin API runs
+			// The status page, health, capabilities and metrics are public
+			// (capabilities is content-free: capabilities.go); the admin API runs
 			// its own AdminAuthorizer (an operator credential, not a relay token).
 			next.ServeHTTP(w, r)
 			return

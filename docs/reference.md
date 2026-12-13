@@ -172,7 +172,8 @@ empty: an unreadable file would otherwise read as unset, and an unset
 ## Persistence & scaling
 
 - **Single instance:** mount a volume at `/data` and set `LANGSTROTH_RELAY_DATA_DIR=/data`
-  (JSON snapshot store; survives restarts). The relay keeps rotated backups
+  (JSON snapshot store; survives restarts). The snapshot is rewritten every
+  5 s when the state changed since the last write, and on shutdown. The relay keeps rotated backups
   of the snapshot on that volume ([Built-in backups](#built-in-backups-memory-store)).
 - **Multiple instances:** set `DATABASE_URL` to a shared Postgres — it takes
   precedence over the snapshot dir, so every instance shares stored state (no
@@ -357,6 +358,46 @@ JSON array as always; two response headers describe the page:
 A client loops `after = X-Hive-Next-After` until `X-Hive-More` is absent. A client
 that ignores the headers still converges: it sets its cursor to the highest seq it
 received and its next poll continues from there.
+
+## Capabilities
+
+`GET /v1/capabilities` tells a client which optional features this relay
+serves, so it doesn't have to probe routes for a `404`. Like `/v1/health` it
+needs no token and says nothing about any workspace or caller:
+
+```json
+{"apiVersion":"v1","sseTypes":["env"],"batchPush":true,"notify":"inprocess",
+ "limits":{"maxBodyBytes":4194304,"envelopePageMaxCount":1000,
+           "envelopePageMaxBytes":4194304,"batchMaxEnvelopes":100}}
+```
+
+`sseTypes` lists what `GET /events` delivers (`env`: the `data: {"seq":N}`
+nudge below); `batchPush` says `POST /envelopes:batch` is served; `notify` is
+`inprocess` when event streams are woken by appends made through the same
+relay process (`none` otherwise). `limits` are the request body cap and the
+paging and batch bounds. Fields may be added; ignore unknown ones. A relay
+older than this route answers `404`: treat that as no optional features.
+
+## Batch push
+
+`POST /v1/workspaces/{id}/envelopes:batch` appends up to 100 envelopes in one
+request, and in one store transaction:
+
+```json
+{"envelopes":[{"body":{...},"idempotencyKey":"evt-1"},{"body":{...}}]}
+→ {"results":[{"seq":7,"duplicate":false},{"seq":3,"duplicate":true}]}
+```
+
+Each item is one `POST /envelopes`: `body` is that request's body and
+`idempotencyKey` its `Idempotency-Key` header (absent: the body's SHA-256),
+scoped to the writer the same way, so a batch and single pushes dedup
+against each other. The request is checked as that many single pushes would
+be: the same token and write guard, the request body cap for the whole
+batch, and the client write rate and per-(room, writer) quota charged one
+token per item (duplicates included). Either every new item is stored, with
+consecutive seqs in item order, or none is and the request fails as a single
+push would (`429`/`507` with the same codes). `duplicate: true` marks an item
+already stored, or repeated earlier in the batch; its `seq` is the stored one.
 
 ## Idempotent push
 
@@ -730,7 +771,10 @@ Open by default (self-host — the URL isn't a secret). To gate:
 - **Durable users + tokens:** manage per-person access over the admin API
   (below) instead of an env list — no redeploy, survives restarts, instant
   revocation. Pair it with `StoreEntitlementVerifier` to make the store the
-  access gate.
+  access gate. `NewStoreEntitlementVerifier` adds a bounded cache of admitted
+  tokens (30 s, 4096 tokens), so a busy client isn't a database lookup per
+  request: a revocation or user disable through this relay's admin API
+  applies at once, and on other replicas within the 30 s.
 
 Workspace keyrings are bounded by refusal, not eviction: past
 `LANGSTROTH_RELAY_MAX_KEYRING_PER_WS` rotations or `LANGSTROTH_RELAY_MAX_KEYRING_BYTES_PER_WS`
