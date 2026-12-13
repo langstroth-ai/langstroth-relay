@@ -107,8 +107,8 @@ names (`LANGSTROTH_RELAY_TRUSTED_PROXIES`), with IPv6 keyed on its /64.
 | `LANGSTROTH_RELAY_MAX_ROOMS_PER_CLIENT` | `0` (off) | rooms a client may create (token subject, else address; IPv6 /64); `429` past it. A room is created by its first write of any kind. A client that rotates addresses gets a fresh count per address, so pair it with `LANGSTROTH_RELAY_MAX_ROOMS` |
 | `LANGSTROTH_RELAY_MAX_ROOMS` | `0` (off) | rooms across the relay, both stores (Postgres re-reads the count every 10 s); `507` `total_rooms` past it. The bound that holds when clients rotate addresses, and the only one on rooms that hold no envelopes |
 | `LANGSTROTH_RELAY_ROOM_RETENTION_DAYS` | `0` (off) | delete a room's envelopes, key rotations and device blobs once nothing has been appended to it for N days; its sequence and roster stay |
-| `LANGSTROTH_RELAY_IP_RATE` / `_BURST` | off / 2x rate | every request per client (except `/`, `/v1/health`, `/metrics`); `429` with `Retry-After` |
-| `LANGSTROTH_RELAY_ROOM_RATE` / `_BURST` | off / 2x rate | every request to one room, all clients together; `429` with `Retry-After` |
+| `LANGSTROTH_RELAY_IP_RATE` / `_BURST` | off / 2x rate | every request per client (except `/`, `/v1/health`, `/metrics`); `429` with `Retry-After`. A batch push is one request, whatever its size |
+| `LANGSTROTH_RELAY_ROOM_RATE` / `_BURST` | off / 2x rate | every request to one room, all clients together; `429` with `Retry-After`. A batch push is one request (up to 100 envelopes), so this bounds requests, not envelopes; `LANGSTROTH_RELAY_WS_WRITER_RATE` bounds envelopes per writer |
 | `LANGSTROTH_RELAY_MAX_INFLIGHT_PER_CLIENT` | `0` (off) | ordinary requests one client (address; IPv6 by /64, and each /48 gets 16x in total) may hold open at once; `429` `client_inflight` past it. Event streams, tunnel WebSockets and blob transfers have their own caps and don't count. Each request in progress can hold a few MiB (a 4 MiB body, a page of envelopes), so this bounds what one address can pin in memory |
 | `LANGSTROTH_RELAY_TUNNEL_PUSH_RATE` / `_BURST` / `_PER_DAY` | `1` / `5` / `2000` | pushes per tunnel host (`0` = no limit) |
 | `LANGSTROTH_RELAY_TENANCY` | unset | tenancy config JSON, normally from `LANGSTROTH_RELAY_TENANCY_FILE`; see [Tenancy](#tenancy-several-organisations-on-one-relay) |
@@ -118,8 +118,8 @@ names (`LANGSTROTH_RELAY_TRUSTED_PROXIES`), with IPv6 keyed on its /64.
 
 | Var | Default | Meaning |
 |---|---|---|
-| `LANGSTROTH_RELAY_PUSH_RATE` / `_BURST` | `100` / `300` | every unauthenticated write (envelopes, keyring, presence, candidates, pairing) per client |
-| `LANGSTROTH_RELAY_WS_WRITER_RATE` / `_BURST` | `20` / `200` | envelope appends per (workspace, writer) |
+| `LANGSTROTH_RELAY_PUSH_RATE` / `_BURST` | `100` / `300` | every unauthenticated write (envelopes, keyring, presence, candidates, pairing) per client; a batch push costs one per envelope. A burst below 100 lowers `batchMaxEnvelopes` to it |
+| `LANGSTROTH_RELAY_WS_WRITER_RATE` / `_BURST` | `20` / `200` | envelope appends per (workspace, writer); a batch push costs one per envelope. A burst below 100 lowers `batchMaxEnvelopes` to it |
 | `LANGSTROTH_RELAY_READ_RATE` / `_BURST` | `100` / `400` | workspace reads (envelopes, keyring, presence, candidates, members, SSE connects) per client; `429` past it |
 | `LANGSTROTH_RELAY_MAX_SSE` | `2000` | concurrent SSE streams per instance (`503` past it; `0` = unlimited) |
 | `LANGSTROTH_RELAY_MAX_SSE_PER_CLIENT` | `100` | concurrent SSE streams per client (token subject, else address; `429` past it; `0` = unlimited) |
@@ -375,13 +375,16 @@ needs no token and says nothing about any workspace or caller:
 nudge below); `batchPush` says `POST /envelopes:batch` is served; `notify` is
 `inprocess` when event streams are woken by appends made through the same
 relay process (`none` otherwise). `limits` are the request body cap and the
-paging and batch bounds. Fields may be added; ignore unknown ones. A relay
+paging and batch bounds; `batchMaxEnvelopes` is 100, or the push or
+per-writer burst when an operator sets one lower (a bigger batch could never
+pass those rates). Fields may be added; ignore unknown ones. A relay
 older than this route answers `404`: treat that as no optional features.
 
 ## Batch push
 
-`POST /v1/workspaces/{id}/envelopes:batch` appends up to 100 envelopes in one
-request, and in one store transaction:
+`POST /v1/workspaces/{id}/envelopes:batch` appends up to `batchMaxEnvelopes`
+(from `GET /v1/capabilities`; 100 by default) envelopes in one request, and in
+one store transaction. A bigger batch gets `400`: split it.
 
 ```json
 {"envelopes":[{"body":{...},"idempotencyKey":"evt-1"},{"body":{...}}]}
@@ -396,7 +399,9 @@ be: the same token and write guard, the request body cap for the whole
 batch, and the client write rate and per-(room, writer) quota charged one
 token per item (duplicates included). Either every new item is stored, with
 consecutive seqs in item order, or none is and the request fails as a single
-push would (`429`/`507` with the same codes). `duplicate: true` marks an item
+push would (`429`/`507` with the same codes). Request-level limits (the
+per-client and per-room request rates, tenant request rates and in-flight
+caps) count a batch as one request. `duplicate: true` marks an item
 already stored, or repeated earlier in the batch; its `seq` is the stored one.
 
 ## Idempotent push

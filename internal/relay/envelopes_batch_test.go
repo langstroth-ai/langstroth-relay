@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -79,6 +80,103 @@ func TestAppendEnvelopesIsAtomicUnderQuota(t *testing.T) {
 		})
 		if err != nil || res[0] != (EnvelopeAppendResult{2, false}) || res[1] != (EnvelopeAppendResult{3, false}) {
 			t.Fatalf("after a refused batch: %v %v", res, err)
+		}
+	})
+}
+
+// A batch resent while the first copy is still committing, racing a single push
+// of one of its keys: every key is stored once, the log has no gaps, and every
+// caller gets the stored seq for each key. On Postgres the loser of a race on a
+// dedup key retries and reports the winner's seq as a duplicate.
+//
+// Three writers per room: a batch can lose to each of the other two at most
+// once, so it always succeeds within its retries.
+func TestAppendEnvelopesConcurrentDedup(t *testing.T) {
+	roomStores(t, func(t *testing.T, s Store) {
+		bs := s.(EnvelopeBatchStore)
+		ctx := qctx(writeQuota{})
+		const rooms, keys = 25, 12
+		mkBatch := func(order []int) []EnvelopeAppend {
+			out := make([]EnvelopeAppend, len(order))
+			for i, k := range order {
+				out[i] = EnvelopeAppend{Body: raw(fmt.Sprintf(`"v%d"`, k)), DedupKey: fmt.Sprintf("k%d", k)}
+			}
+			return out
+		}
+		fwd, rev := make([]int, keys), make([]int, keys)
+		for i := range keys {
+			fwd[i], rev[i] = i, keys-1-i
+		}
+		for r := range rooms {
+			room := fmt.Sprintf("race-%d", r)
+			single := r % keys
+			var wg sync.WaitGroup
+			var mu sync.Mutex
+			got := map[string][]uint64{} // key -> seqs reported to callers
+			report := func(k string, seq uint64) {
+				mu.Lock()
+				got[k] = append(got[k], seq)
+				mu.Unlock()
+			}
+			start := make(chan struct{})
+			for _, order := range [][]int{fwd, rev} {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					<-start
+					items := mkBatch(order)
+					res, err := bs.AppendEnvelopes(ctx, room, items)
+					if err != nil {
+						t.Errorf("%s: batch: %v", room, err)
+						return
+					}
+					for i, x := range res {
+						report(items[i].DedupKey, x.Seq)
+					}
+				}()
+			}
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				k := fmt.Sprintf("k%d", single)
+				seq, err := s.AppendEnvelope(ctx, room, raw(fmt.Sprintf(`"v%d"`, single)), k)
+				if err != nil {
+					t.Errorf("%s: single: %v", room, err)
+					return
+				}
+				report(k, seq)
+			}()
+			close(start)
+			wg.Wait()
+			if t.Failed() {
+				return
+			}
+			rows, err := s.EnvelopesAfter(ctx, room, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(rows) != keys {
+				t.Fatalf("%s: %d envelopes stored, want %d (each key once)", room, len(rows), keys)
+			}
+			stored := map[string]uint64{}
+			for i, e := range rows {
+				if e.Seq != uint64(i+1) {
+					t.Fatalf("%s: seq %d at position %d: the log has a gap", room, e.Seq, i)
+				}
+				var v string
+				if err := json.Unmarshal(e.Body, &v); err != nil {
+					t.Fatal(err)
+				}
+				stored["k"+strings.TrimPrefix(v, "v")] = e.Seq
+			}
+			for k, seqs := range got {
+				for _, seq := range seqs {
+					if seq != stored[k] {
+						t.Fatalf("%s: %s reported as seq %d, stored at %d", room, k, seq, stored[k])
+					}
+				}
+			}
 		}
 	})
 }
@@ -173,16 +271,14 @@ func TestBatchPushChargesPerWriterQuotaPerItem(t *testing.T) {
 	s.wsWriterLimit = newIPRateLimiter(0.0001, 5) // 5 appends, effectively no refill
 	h := s.Handler()
 
-	// A batch bigger than what's left is refused whole, and stores nothing.
-	rec, _ := postBatch(t, h, "w", "", []batchItem{
-		{Body: raw(`1`)}, {Body: raw(`2`)}, {Body: raw(`3`)}, {Body: raw(`4`)}, {Body: raw(`5`)}, {Body: raw(`6`)},
-	})
-	if rec.Code != http.StatusTooManyRequests || !strings.Contains(rec.Body.String(), refRoomWriterRate) {
-		t.Fatalf("oversized batch: %d %s", rec.Code, rec.Body.String())
-	}
 	// Three items cost three appends: two single pushes are left, then none.
 	if rec, _ := postBatch(t, h, "w", "", []batchItem{{Body: raw(`1`)}, {Body: raw(`2`)}, {Body: raw(`3`)}}); rec.Code != 200 {
 		t.Fatalf("batch of 3: %d %s", rec.Code, rec.Body.String())
+	}
+	// A batch bigger than what's left is refused whole, and stores nothing.
+	rec, _ := postBatch(t, h, "w", "", []batchItem{{Body: raw(`4`)}, {Body: raw(`5`)}, {Body: raw(`6`)}})
+	if rec.Code != http.StatusTooManyRequests || !strings.Contains(rec.Body.String(), refRoomWriterRate) {
+		t.Fatalf("batch past what's left: %d %s", rec.Code, rec.Body.String())
 	}
 	for i := range 2 {
 		if rec, _ := postSingle(t, h, "w", "", "", fmt.Sprintf(`"s%d"`, i)); rec.Code != 200 {
@@ -215,6 +311,54 @@ func TestBatchPushChargesClientWriteRatePerItem(t *testing.T) {
 	rec, _ := postBatch(t, h, "w", "", []batchItem{{Body: raw(`4`)}, {Body: raw(`5`)}})
 	if rec.Code != http.StatusTooManyRequests || !strings.Contains(rec.Body.String(), refWriteRate) {
 		t.Fatalf("batch past the client rate: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+// A batch bigger than a rate bucket can hold could never pass: the relay
+// advertises the smaller limit and answers such a batch 400, not an endless 429.
+func TestBatchLimitFollowsTheWriteBursts(t *testing.T) {
+	items := func(n int) []batchItem {
+		out := make([]batchItem, n)
+		for i := range out {
+			out[i] = batchItem{Body: raw(fmt.Sprint(i))}
+		}
+		return out
+	}
+	for _, tc := range []struct {
+		name        string
+		push, write *ipRateLimiter
+		want        int
+	}{
+		{"defaults", nil, nil, maxBatchEnvelopes},
+		{"writer burst", nil, newIPRateLimiter(20, 50), 50},
+		{"push burst", newIPRateLimiter(100, 30.5), nil, 30},
+		{"both", newIPRateLimiter(100, 40), newIPRateLimiter(20, 50), 40},
+		{"rate off", nil, newIPRateLimiter(0, 10), maxBatchEnvelopes},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// A fresh relay per request: each starts with full buckets.
+			mk := func() http.Handler {
+				s := New(Options{Store: newMemoryStore(), Entitlement: entitlementPolicy{kind: entOpen}})
+				if tc.push != nil {
+					s.pushLimiter = newIPRateLimiter(tc.push.rate, tc.push.burst)
+				}
+				if tc.write != nil {
+					s.wsWriterLimit = newIPRateLimiter(tc.write.rate, tc.write.burst)
+				}
+				return s.Handler()
+			}
+			_, m, body := getCapabilities(t, mk())
+			limits, _ := m["limits"].(map[string]any)
+			if got, _ := limits["batchMaxEnvelopes"].(float64); int(got) != tc.want {
+				t.Fatalf("advertised %v, want %d: %s", limits["batchMaxEnvelopes"], tc.want, body)
+			}
+			if rec, _ := postBatch(t, mk(), "w", "", items(tc.want+1)); rec.Code != http.StatusBadRequest {
+				t.Fatalf("batch of %d: %d %s, want 400", tc.want+1, rec.Code, rec.Body.String())
+			}
+			if rec, _ := postBatch(t, mk(), "w", "", items(tc.want)); rec.Code != http.StatusOK {
+				t.Fatalf("batch of %d: %d %s", tc.want, rec.Code, rec.Body.String())
+			}
+		})
 	}
 }
 

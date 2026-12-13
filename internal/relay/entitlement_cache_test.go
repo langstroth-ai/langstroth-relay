@@ -87,6 +87,53 @@ func issueTestToken(t *testing.T, s Store) (raw, tokenID, userID string) {
 	return raw, rec.ID, u.ID
 }
 
+// hookResolveStore runs a hook after each ResolveToken lookup, before the
+// verifier sees the result.
+type hookResolveStore struct {
+	*memoryStore
+	after func()
+}
+
+func (h *hookResolveStore) ResolveToken(ctx context.Context, hash string, now int64) (*TokenClaims, bool, error) {
+	c, ok, err := h.memoryStore.ResolveToken(ctx, hash, now)
+	if h.after != nil {
+		h.after()
+	}
+	return c, ok, err
+}
+
+// A lookup that resolved a token before a revocation must not put the stale
+// admission back after the revocation dropped the cache.
+func TestInvalidateDuringLookupKeepsRevocationImmediate(t *testing.T) {
+	ctx := context.Background()
+	st := &hookResolveStore{memoryStore: newMemoryStore()}
+	raw, tokID, _ := issueTestToken(t, st)
+	v := NewStoreEntitlementVerifier(st)
+	// The revocation commits, and the cache is dropped, while the lookup is
+	// between ResolveToken (which saw the live token) and storing its result.
+	st.after = func() {
+		st.after = nil
+		if err := st.RevokeToken(ctx, tokID, 1000); err != nil {
+			t.Error(err)
+		}
+		v.InvalidateCache()
+	}
+	if _, ok := v.Allow(raw, 1000); !ok {
+		t.Fatal("the in-flight lookup itself resolved before the revocation")
+	}
+	if v.Cache.Len() != 0 {
+		t.Fatalf("stale admission cached after the revocation (len %d)", v.Cache.Len())
+	}
+	if _, ok := v.Allow(raw, 1001); ok {
+		t.Fatal("revoked token admitted from the cache on the same relay")
+	}
+	// Lookups that start after the revocation cache again.
+	raw2, _, _ := issueTestToken(t, st)
+	if _, ok := v.Allow(raw2, 1002); !ok || v.Cache.Len() != 1 {
+		t.Fatalf("a later lookup should be cached: ok=%v len=%d", ok, v.Cache.Len())
+	}
+}
+
 func TestStoreVerifierCacheAvoidsRepeatLookups(t *testing.T) {
 	st := &countingResolveStore{memoryStore: newMemoryStore()}
 	raw, _, _ := issueTestToken(t, st)
@@ -139,7 +186,7 @@ func TestStoreVerifierCacheRevocationWithinTTL(t *testing.T) {
 
 func TestStoreVerifierCacheHonoursClaimExpiry(t *testing.T) {
 	c := NewEntitlementCache(30*time.Second, 16)
-	c.put("k", &TokenClaims{Sub: "a", Exp: 1010}, 1000)
+	c.put("k", &TokenClaims{Sub: "a", Exp: 1010}, 1000, c.generation())
 	if _, ok := c.get("k", 1009); !ok {
 		t.Fatal("entry should be valid before exp")
 	}
@@ -151,10 +198,10 @@ func TestStoreVerifierCacheHonoursClaimExpiry(t *testing.T) {
 func TestEntitlementCacheIsBounded(t *testing.T) {
 	c := NewEntitlementCache(time.Minute, 3)
 	for _, k := range []string{"a", "b", "c"} {
-		c.put(k, &TokenClaims{Sub: k}, 1)
+		c.put(k, &TokenClaims{Sub: k}, 1, c.generation())
 	}
 	c.get("a", 2) // a is now the most recently used
-	c.put("d", &TokenClaims{Sub: "d"}, 2)
+	c.put("d", &TokenClaims{Sub: "d"}, 2, c.generation())
 	if c.Len() != 3 {
 		t.Fatalf("len %d, want 3", c.Len())
 	}

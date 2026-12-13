@@ -21,10 +21,19 @@ import (
 // server drops the whole cache), and on every other replica within TTL, when
 // that replica's cached entry expires and the next lookup misses. A token's
 // LastUsed time is refreshed at most once per TTL for the same reason.
+//
+// A lookup that started before an Invalidate never stores its result after it:
+// Invalidate bumps a generation, and an admission is stored only when the
+// generation read before its lookup is still current.
+//
+// A verifier that wraps a StoreEntitlementVerifier (one that tries several
+// sources, say) must forward InvalidateCache to it; otherwise the admin API
+// can't reach the cache and a revocation on this relay waits out the TTL too.
 type EntitlementCache struct {
 	mu  sync.Mutex
 	ttl int64 // seconds
 	max int
+	gen uint64     // bumped by Invalidate
 	ll  *list.List // front = most recently used
 	m   map[string]*list.Element
 }
@@ -82,9 +91,21 @@ func (c *EntitlementCache) get(key string, now int64) (*TokenClaims, bool) {
 	return cloneClaims(&e.claims), true
 }
 
+// generation returns the current invalidation generation; pass it to put
+// after the lookup it was read before.
+func (c *EntitlementCache) generation() uint64 {
+	if c == nil {
+		return 0
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.gen
+}
+
 // put remembers claims for key from now, evicting the least recently used
-// entry past the size bound.
-func (c *EntitlementCache) put(key string, claims *TokenClaims, now int64) {
+// entry past the size bound. It stores nothing when the cache was invalidated
+// since gen was read: the lookup may predate a revocation.
+func (c *EntitlementCache) put(key string, claims *TokenClaims, now int64, gen uint64) {
 	if c == nil || claims == nil {
 		return
 	}
@@ -97,6 +118,9 @@ func (c *EntitlementCache) put(key string, claims *TokenClaims, now int64) {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.gen != gen {
+		return
+	}
 	if el, ok := c.m[key]; ok {
 		e := el.Value.(*entCacheEntry)
 		e.claims, e.until = *cloneClaims(claims), until
@@ -119,6 +143,7 @@ func (c *EntitlementCache) Invalidate() {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.gen++
 	c.ll.Init()
 	clear(c.m)
 }

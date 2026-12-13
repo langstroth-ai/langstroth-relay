@@ -19,7 +19,8 @@ import "net/http"
 //     appends made through this relay process wake its streams) or "none".
 //   - limits: maxBodyBytes caps any JSON request body (a batch included);
 //     envelopePageMaxCount and envelopePageMaxBytes bound one page of
-//     GET /envelopes; batchMaxEnvelopes caps the items of one batch.
+//     GET /envelopes; batchMaxEnvelopes caps the items of one batch (100,
+//     or less when the relay's write-rate bursts are set lower).
 //
 // New fields may be added; clients ignore the ones they don't know.
 
@@ -51,7 +52,7 @@ func (s *Server) capabilities(w http.ResponseWriter, _ *http.Request) {
 	}
 	if _, ok := s.store.(EnvelopeBatchStore); ok {
 		out.BatchPush = true
-		out.Limits.BatchMaxEnvelopes = maxBatchEnvelopes
+		out.Limits.BatchMaxEnvelopes = s.batchMaxEnvelopes()
 	}
 	if _, ok := s.store.(notifyStore); ok {
 		out.Notify = "inprocess"

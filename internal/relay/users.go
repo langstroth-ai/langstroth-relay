@@ -98,7 +98,8 @@ func NewStoreEntitlementVerifier(store Store) StoreEntitlementVerifier {
 	return StoreEntitlementVerifier{Store: store, Cache: NewEntitlementCache(0, 0)}
 }
 
-// InvalidateCache drops the cached admissions (a no-op without a Cache).
+// InvalidateCache drops the cached admissions (a no-op without a Cache). A
+// verifier that wraps this one must forward the call (see EntitlementCache).
 func (v StoreEntitlementVerifier) InvalidateCache() { v.Cache.Invalidate() }
 
 func (v StoreEntitlementVerifier) now() int64 {
@@ -118,11 +119,12 @@ func (v StoreEntitlementVerifier) Allow(token string, nowUnix int64) (*TokenClai
 	if claims, ok := v.Cache.get(hash, nowUnix); ok {
 		return claims, true
 	}
+	gen := v.Cache.generation()
 	claims, ok, err := v.Store.ResolveToken(context.Background(), hash, nowUnix)
 	if err != nil || !ok {
 		return nil, false
 	}
-	v.Cache.put(hash, claims, nowUnix)
+	v.Cache.put(hash, claims, nowUnix, gen)
 	return claims, true
 }
 
