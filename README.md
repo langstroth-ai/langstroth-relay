@@ -52,7 +52,12 @@ curl localhost:8443/v1/health   # ok
   `inprocess` for one process, or `none`), and its paging and batch
   limits. An older
   relay answers `404`: a client treats that as no optional features
-  ([docs/reference.md](docs/reference.md#capabilities)).
+  ([docs/reference.md](docs/reference.md#capabilities)). Ligus 0.10 asks:
+  it pushes its writes in batches where `batchPush` is listed, and the
+  desktop and `ligus serve` open their event stream with
+  `?types=env,presence` where `presence` is listed, reading presence from
+  the frames instead of polling `GET /presence`. Against an older relay they
+  work as before.
 - **What its operator can see:** ciphertext and its sizes, timing, random
   room ids and client addresses. Never the content.
 
