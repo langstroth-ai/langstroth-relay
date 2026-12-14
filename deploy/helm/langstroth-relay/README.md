@@ -488,7 +488,8 @@ hops; a header from any other peer is ignored.
 
 ## Explicitly unsupported in 2.0
 
-- More than one relay-sync replica, autoscaling, or tunnel/langstroth-auth HA.
+- More than one relay-sync replica without Postgres (see Scaling),
+  autoscaling, a second relay-pairing or tunnel pod, or langstroth-auth HA.
 - Mutually distrusting tenants on one relay, langstroth-auth or cluster.
 - The deprecated in-chart Postgres (`postgres.enabled`) for anything but
   development; HA for the bundled Postgres (use `cnpg` with `instances: 3`).

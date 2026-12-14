@@ -17,8 +17,10 @@ Two separate features:
    limits, admin scope and metrics.
 
 Both stay **single replica**: tenancy is logical isolation inside one
-process, not high availability. Pairing codes, SSE fan-out, rate limiters and
-tunnel control connections are in-process state, as before.
+process, not high availability. Pairing codes, rate limiters and tunnel
+control connections are in-process state, as before. Event streams are the
+one exception: relays that share a Postgres database wake each other's
+streams over `LISTEN/NOTIFY` ([reference](reference.md#live-push-server-sent-events)).
 
 ## What a client needs from the relay (retention constraint)
 
