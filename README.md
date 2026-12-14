@@ -43,6 +43,16 @@ curl localhost:8443/v1/health   # ok
   and, when turned on, runs the phone tunnel between the Ligus phone apps
   (iPhone and Android) and a `ligus serve` host, with end-to-end encrypted
   push through APNs and FCM for app builds you publish yourself.
+- **What clients can ask it:** `GET /v1/capabilities` (no token) lists the
+  optional features this relay serves: batch push
+  (`POST /v1/workspaces/{id}/envelopes:batch`, up to 100 envelopes in one
+  request and one transaction), the event types its stream carries
+  (`env` nudges and typed `presence` events), which writes wake a stream
+  (`notify`: `postgres` across every relay sharing the database,
+  `inprocess` for one process, or `none`), and its paging and batch
+  limits. An older
+  relay answers `404`: a client treats that as no optional features
+  ([docs/reference.md](docs/reference.md#capabilities)).
 - **What its operator can see:** ciphertext and its sizes, timing, random
   room ids and client addresses. Never the content.
 
@@ -220,7 +230,7 @@ Examples: `deploy/compose/langstroth-auth-pocket-id`, `deploy/compose/langstroth
 ## Develop and test
 
 ```sh
-go test -race ./...                           # unit, HTTP, snapshot, chart render tests (with helm)
+go test -race ./...                           # unit, HTTP, SQLite, chart render tests (with helm)
 TEST_DATABASE_URL=postgres://... go test ./... # also the Postgres integration tests
 helm lint --strict deploy/helm/langstroth-relay
 ```

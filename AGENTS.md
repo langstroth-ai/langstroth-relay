@@ -22,14 +22,14 @@ usage).
 
 | Goal | Run | Database | Human input needed |
 |---|---|---|---|
-| Try it / one person, one machine | `deploy/agent/local.sh` (binary) | memory + snapshot in a data dir | none (loopback only) |
+| Try it / one person, one machine | `deploy/agent/local.sh` (binary) | SQLite (`relay.db`) in a data dir | none (loopback only) |
 | Try it on a laptop cluster (kind, k3d, OrbStack) | scenario `eval-memory` | SQLite on a PVC | none |
 | Small team on Kubernetes, no managed Postgres | scenario `team-bundled` | chart's single hardened Postgres pod | exposure (ingress, DNS, TLS) |
 | Team with a managed/existing Postgres | scenario `team-external` | external, `sslmode=verify-full` | DSN file, database CIDRs, exposure |
 | Production-shaped, HA database | scenario `team-cnpg` | CloudNativePG, 3 instances, backups | operator install, backup bucket + credentials, exposure |
 | Evaluate the CloudNativePG path | scenario `team-cnpg-eval` | CNPG, 1 instance, backups OFF | operator install |
-| One Linux host with Docker (relay + Postgres, or alone) | `deploy/compose/langstroth-relay` ([docs/deploy.md](docs/deploy.md#docker-compose)) | Postgres container, or memory + snapshot on a volume | `.env` (database password; `RELAY_DOMAIN` for the Caddy TLS profile) |
-| One Linux host, no containers | `deploy/systemd/` ([docs/deploy.md](docs/deploy.md#systemd)) | memory + snapshot, or `DATABASE_URL` | root to install the unit, a TLS proxy |
+| One Linux host with Docker (relay + Postgres, or alone) | `deploy/compose/langstroth-relay` ([docs/deploy.md](docs/deploy.md#docker-compose)) | Postgres container, or SQLite on a volume (`compose.standalone.yaml`) | `.env` (database password; `RELAY_DOMAIN` for the Caddy TLS profile) |
+| One Linux host, no containers | `deploy/systemd/` ([docs/deploy.md](docs/deploy.md#systemd)) | SQLite in `/var/lib/langstroth-relay`, or `DATABASE_URL` | root to install the unit, a TLS proxy |
 | Sign-in with your IdP in front of a relay | scenario `auth-file` / `auth-bundled` / `auth-cnpg-eval` / `auth-external` (chart `langstroth-auth`) | as named | IdP client + secret, public URL, tenants, exposure |
 
 Not sure? Ask the human. Default to `local.sh` for one person and
