@@ -26,6 +26,8 @@ names (`LANGSTROTH_RELAY_TRUSTED_PROXIES`), with IPv6 keyed on its /64.
 | `LANGSTROTH_RELAY_DATA_DIR` | empty | embedded SQLite store (`relay.db`) here, one relay process per directory. Ignored if `DATABASE_URL` is set. An older `relay-state.json` here is imported once into an empty database |
 | `LANGSTROTH_RELAY_STORE` | empty | `memory`: keep everything in memory (lost on restart), for tests and throwaway relays. Refused together with `DATABASE_URL` or `LANGSTROTH_RELAY_DATA_DIR`. With none of the three set the relay refuses to start |
 | `LANGSTROTH_RELAY_REQUIRE_DB` | off | `1`: refuse to start without `DATABASE_URL` instead of falling back to memory |
+| `LANGSTROTH_RELAY_NOTIFY` | `postgres` | With `DATABASE_URL`: `postgres` wakes event streams on every relay sharing the database over `LISTEN/NOTIFY`; `inprocess` only those of the relay that took the write. Another value stops the relay. See [Live push](#live-push-server-sent-events) |
+| `LANGSTROTH_RELAY_NOTIFY_DATABASE_URL` | `DATABASE_URL` | a direct (session) connection for `LISTEN`, when `DATABASE_URL` goes through a transaction-pooling PgBouncer (where `LISTEN` hears nothing). A secret: use `_FILE` or the secrets directory |
 | `LANGSTROTH_RELAY_BACKUP` | `on` | SQLite store: copy the database, gzipped, into the backup directory every interval and on shutdown. No effect with `DATABASE_URL`. A value other than on/off stops the relay. See [Built-in backups](#built-in-backups-sqlite-store) |
 | `LANGSTROTH_RELAY_BACKUP_DIR` | `<data dir>/backups` | Where backups go (created mode `0700`); refused when it is a symlink or writable by others |
 | `LANGSTROTH_RELAY_BACKUP_INTERVAL` | `1h` | Go duration, at least `1m`. An unchanged or empty state is skipped |
@@ -152,7 +154,12 @@ else the relay refuses to start.
 
 **Pod roles.** `LANGSTROTH_RELAY_ROUTES=tunnel` serves only `/v1/tunnel/*`,
 `/v1/health` and `/metrics` (the Helm chart sets it on the tunnel pod, so
-pairing has one store, on relay-sync). Push keys (APNs settings,
+pairing has one store, on relay-sync). With several relay-sync replicas the
+chart splits the rest: `LANGSTROTH_RELAY_ROUTES=pairing` serves only the
+routes whose state lives in the process (`/v1/pair`, `/v1/pair/*`,
+`/v1/mailboxes/*`, `/v1/link-codes/*`) plus `/v1/health` and `/metrics`, on
+one pod; `LANGSTROTH_RELAY_ROUTES=sync` serves everything else and answers
+those with `404`. Push keys (APNs settings,
 `LANGSTROTH_RELAY_FCM_CREDENTIALS_FILE`) on a process whose tunnel is off are
 refused at startup: push only goes out through the tunnel, so keep the keys on
 the tunnel pod alone.
@@ -180,9 +187,17 @@ empty: an unreadable file would otherwise read as unset, and an unset
   disk, not NFS.
 - **Multiple instances:** set `DATABASE_URL` to a shared Postgres — it takes
   precedence over `LANGSTROTH_RELAY_DATA_DIR`, so every instance shares stored state (no
-  migration). Short pairing codes, SSE fan-out and rate limits stay per
-  process, so the Helm chart runs exactly one sync instance; more than
-  one is unsupported.
+  migration), and event streams wake across instances over `LISTEN/NOTIFY`
+  ([Live push](#live-push-server-sent-events)). Short pairing codes,
+  approval mailboxes and link codes stay in one process, so send
+  `/v1/pair`, `/v1/mailboxes` and `/v1/link-codes` to a single instance
+  (`LANGSTROTH_RELAY_ROUTES=pairing`; the others run
+  `LANGSTROTH_RELAY_ROUTES=sync`), as the Helm chart does with
+  `sync.replicas` above 1. Rate limits, stream caps and the cached room and
+  contact totals (re-read every 10 s) are per instance, so N instances
+  admit up to N times the configured rates. SQLite and memory relays are
+  one instance each: the Helm chart refuses `sync.replicas` above 1 unless
+  `database.mode` is a Postgres one.
 - **On Kubernetes** the chart's `database.mode` picks the Postgres: `external`
   (managed), `cnpg` (a CloudNativePG cluster in the release namespace, HA and
   PITR) or `bundled` (one hardened pod with TLS and nightly dumps, no HA).
@@ -372,15 +387,19 @@ serves, so it doesn't have to probe routes for a `404`. Like `/v1/health` it
 needs no token and says nothing about any workspace or caller:
 
 ```json
-{"apiVersion":"v1","sseTypes":["env"],"batchPush":true,"notify":"inprocess",
+{"apiVersion":"v1","sseTypes":["env","presence"],"batchPush":true,"notify":"postgres",
  "limits":{"maxBodyBytes":4194304,"envelopePageMaxCount":1000,
            "envelopePageMaxBytes":4194304,"batchMaxEnvelopes":100}}
 ```
 
-`sseTypes` lists what `GET /events` delivers (`env`: the `data: {"seq":N}`
-nudge below); `batchPush` says `POST /envelopes:batch` is served; `notify` is
-`inprocess` when event streams are woken by appends made through the same
-relay process (`none` otherwise). `limits` are the request body cap and the
+`sseTypes` lists the event types `GET /events?types=` delivers (`env`: the
+`data: {"seq":N}` nudge; `presence`: `event: presence` frames; see
+[Live push](#live-push-server-sent-events)); `batchPush` says
+`POST /envelopes:batch` is served; `notify` says which writes wake a stream:
+`postgres` (writes through any relay sharing this database; reported only
+while this relay's `LISTEN` link is up and has proven itself), `inprocess`
+(writes through this relay process only) or `none` (streams carry only
+keep-alives; poll). `limits` are the request body cap and the
 paging and batch bounds; `batchMaxEnvelopes` is 100, or the push or
 per-writer burst when an operator sets one lower (a bigger batch could never
 pass those rates). Fields may be added; ignore unknown ones. A relay
@@ -424,18 +443,81 @@ another writer will use; without a header, by the SHA-256 of the sealed body.
 client wake instantly on new traffic instead of polling on a timer. It is a
 content-blind **nudge** channel — never envelope bodies:
 
-- on connect: `: connected` (a comment), then optionally `data: {"seq":<head>}`;
+- on connect: `: connected` (a comment), then `data: {"seq":<head>}`;
 - on every new envelope appended to the workspace: `data: {"seq":<newSeq>}` —
-  the client pulls with its own `?after=` cursor over `GET /envelopes`;
+  the client pulls with its own `?after=` cursor over `GET /envelopes`
+  (nudges coalesce: a slow reader gets the newest seq once);
 - every ~25s idle: a `: keep-alive` comment to survive proxy idle timeouts.
+
+That is the whole stream without `?types=`, unchanged since it shipped:
+older clients treat any `data:` line as "pull now", so nothing else is
+sent to them.
+
+**Typed events (opt-in).** `?types=` takes a comma-separated list of the
+types `GET /v1/capabilities` lists in `sseTypes`. Unknown types are ignored;
+a list with none this relay serves gets `400`.
+
+- `env`: the envelope nudge above, unchanged (no `event:` line). Leave it
+  out and the stream carries no envelope nudges and no head seq.
+- `presence`: frames `event: presence` with one JSON object in `data:`:
+
+  ```
+  event: presence
+  data: {"deviceId":"phone-1","state":"updated","data":{...}}
+  ```
+
+  `state` is `updated` (the device published a presence slot that differs
+  from the one stored; `data` is the slot as published, compacted, when it
+  is at most 4096 bytes, else absent and `GET /presence` has it),
+  `connected` (a stream naming the device opened and it had none open on
+  that relay process), `disconnected` (its last such stream closed), or
+  `resync` (no `deviceId`: events may have been missed, because the client
+  read too slowly or a relay lost its link to the others; re-read
+  `GET /presence`). Re-publishing an unchanged slot sends nothing.
+  Per device, a later event replaces an earlier one of the same kind that
+  the client has not read yet.
+
+`?device=<id>` (1 to 256 bytes) names the device holding the stream, so the
+relay announces it `connected` and `disconnected`. That changes what other
+members see, so it needs write access to the workspace (the write guard) on
+top of read access (`403` otherwise). A relay that stops without closing
+its streams announces nothing on its own: with Postgres fan-out the other
+relays announce its devices `disconnected` once it has been silent for 60 s;
+keep a timeout on presence as the backstop.
+
+To start from a complete picture, open the stream, wait for `: connected`,
+then `GET /presence` and `GET /envelopes?after=`: a change made after the
+stream opened is in those answers or arrives as a frame, never neither.
 
 Read-authorized exactly like the other workspace reads (`enforceRead`), and
 counted against the read rate. Each client may hold at most
 `LANGSTROTH_RELAY_MAX_SSE_PER_CLIENT` streams (`429` past it), and the instance at
-most `LANGSTROTH_RELAY_MAX_SSE` (`503`). Fan-out
-is **single-instance / in-process** today; cross-instance push (Postgres
-`LISTEN/NOTIFY`) is tracked as a follow-up, and multi-instance deployments keep
-the `?after=` poll as the backstop.
+most `LANGSTROTH_RELAY_MAX_SSE` (`503`).
+
+**Across relay instances.** With `DATABASE_URL`, every relay sharing the
+database wakes the others' streams over Postgres `LISTEN/NOTIFY` (channel
+`langstroth_relay_events`), on by default (`LANGSTROTH_RELAY_NOTIFY`).
+Notifications carry only what the frames carry (workspace id, seq, device
+id, state and inline slot), are sent off the write path (coalesced, one
+round trip per batch) and never delay or fail a write; a lost one costs a
+wake-up, not data. The listener holds one connection of its own, outside
+the pool, so count one more per relay against `max_connections`. Each
+relay proves its listener with a probe before
+`/v1/capabilities` says `postgres`. `LISTEN` needs a session connection:
+behind a transaction-pooling PgBouncer it hears nothing, the probe fails
+(logged, retried with backoff) and the relay reports `inprocess`; set
+`LANGSTROTH_RELAY_NOTIFY_DATABASE_URL` to a direct connection for the
+listener. After any gap in listening, every local stream gets its head seq
+and a presence `resync`. A token revocation through one relay's admin API
+also drops the others' token caches over the same channel. `connected` and
+`disconnected` follow the device across instances: each relay tracks which
+instances hold a stream naming the device, so `connected` comes when the
+first opens and `disconnected` only when none is left (a phone that
+reconnects through another instance is not reported offline when the one it
+left notices the dead socket later). Relays send a heartbeat every 20 s; an
+instance silent for 60 s (it crashed) loses its streams, which are then
+announced `disconnected`. A relay that (re)connects its listener asks the
+others to re-announce theirs.
 
 ## Pairing codes
 
@@ -666,8 +748,10 @@ routes", which is what a reset across tenants gets too.
 they are in no store (SQLite or Postgres). A restart forgets every
 registration and live request; Ligus members register again when a call
 answers `mailbox_unknown`, and a request lives 15 minutes at most anyway.
-This matches the Helm chart, which runs exactly one sync process; the
-tunnel-only pod (`LANGSTROTH_RELAY_ROUTES=tunnel`) answers `404` here.
+This matches the Helm chart, which serves them from one process: relay-sync,
+or relay-pairing when relay-sync has several replicas (those answer `404`
+here, `LANGSTROTH_RELAY_ROUTES=sync`), and the tunnel-only pod
+(`LANGSTROTH_RELAY_ROUTES=tunnel`) answers `404` here.
 
 **Metrics.** `hive_relay_mailboxes`, `hive_relay_mailbox_requests`,
 `hive_relay_mailbox_bytes` (gauges) and
@@ -785,7 +869,8 @@ Open by default (self-host — the URL isn't a secret). To gate:
   access gate. `NewStoreEntitlementVerifier` adds a bounded cache of admitted
   tokens (30 s, 4096 tokens), so a busy client isn't a database lookup per
   request: a revocation or user disable through this relay's admin API
-  applies at once, and on other replicas within the 30 s.
+  applies at once; on other replicas sharing a Postgres store as soon as
+  the event fan-out delivers it, and within the 30 s at worst.
 
 Workspace keyrings are bounded by refusal, not eviction: past
 `LANGSTROTH_RELAY_MAX_KEYRING_PER_WS` rotations or `LANGSTROTH_RELAY_MAX_KEYRING_BYTES_PER_WS`

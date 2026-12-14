@@ -65,14 +65,24 @@ tunnel:
     apps: []
 
 sync:
-  # Exactly one in 2.0 (rendering fails otherwise): pairing codes, SSE
-  # fan-out and rate limits are per process (README, "Scaling"). Kept as
-  # values so a future release can lift the limit.
+  # relay-sync replicas. More than one needs Postgres and ingress or
+  # httpRoute (rendering fails otherwise): event streams wake across pods
+  # over LISTEN/NOTIFY, and a single relay-pairing pod serves pairing codes,
+  # mailboxes and link codes, which live in process. Rate limits stay per
+  # pod (README, "Scaling"). The SQLite and memory stores stay at one.
   replicas: 1
+  # Not supported; set a fixed replicas count.
   autoscaling:
     enabled: false
+  # A PodDisruptionBudget (maxUnavailable 1); needs replicas of 2 or more.
   pdb:
     enabled: false
+  resources:
+    requests: { cpu: 50m, memory: 64Mi }
+    limits: { cpu: "1", memory: 256Mi }
+
+# relay-pairing, rendered only when sync.replicas is above 1.
+pairingPod:
   resources:
     requests: { cpu: 50m, memory: 64Mi }
     limits: { cpu: "1", memory: 256Mi }

@@ -55,3 +55,43 @@ func TestRoutesAndAPNsConfig(t *testing.T) {
 		t.Error("no APNs, no error")
 	}
 }
+
+// With several relay-sync replicas, the routes whose state lives in the
+// process are served by one pairing pod only; the replicas 404 them rather
+// than keep a second, disconnected copy.
+func TestSyncAndPairingRoutes(t *testing.T) {
+	inner := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(299) })
+	local := []string{"/v1/pair", "/v1/pair/ABCD", "/v1/mailboxes/m", "/v1/mailboxes/m/requests/r/msgs", "/v1/link-codes/X"}
+	shared := []string{"/v1/workspaces/w/envelopes", "/v1/workspaces/w/events", "/v1/capabilities", "/v1/contacts/x", "/v1/pairing", "/v1/tunnel/info"}
+	for role, serves := range map[string][]string{"pairing": local, "sync": shared} {
+		h := restrictRoutes(inner, env(map[string]string{"LANGSTROTH_RELAY_ROUTES": role}))
+		other := shared
+		if role == "sync" {
+			other = local
+		}
+		for _, p := range serves {
+			if code := serveCode(h, p); code != 299 {
+				t.Errorf("%s: %s answered %d, want served", role, p, code)
+			}
+		}
+		for _, p := range other {
+			if code := serveCode(h, p); code != 404 {
+				t.Errorf("%s: %s answered %d, want 404", role, p, code)
+			}
+		}
+		for _, p := range []string{"/v1/health", "/metrics"} {
+			if code := serveCode(h, p); code != 299 {
+				t.Errorf("%s: %s answered %d", role, p, code)
+			}
+		}
+		if err := routesConfigError(env(map[string]string{"LANGSTROTH_RELAY_ROUTES": role})); err != nil {
+			t.Errorf("%s refused: %v", role, err)
+		}
+	}
+}
+
+func serveCode(h http.Handler, path string) int {
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("GET", path, nil))
+	return rec.Code
+}

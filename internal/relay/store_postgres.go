@@ -22,11 +22,12 @@ import (
 // takes a row lock — correct under concurrency across instances.
 type postgresStore struct {
 	pool *pgxpool.Pool
-	// notify wakes this instance's SSE subscribers on a new append. In-process
-	// only: an append committed by another instance is NOT fanned out here —
-	// cross-instance push (Postgres LISTEN/NOTIFY) is the tracked follow-up
-	// (#151). Until then multi-instance clients keep their poll as the backstop.
+	// notify wakes event streams on a new append or presence change. fanout
+	// (notify_postgres.go) carries those events to the other relay processes
+	// sharing the database and delivers theirs here; nil with
+	// LANGSTROTH_RELAY_NOTIFY=inprocess.
 	notify *wsNotifier
+	fanout *pgFanout
 
 	// Keyring caps (refuse past them; see AppendKeyRotation). 0 = unbounded.
 	maxKeyringPerWS      int
@@ -99,10 +100,36 @@ func newPostgresStore(ctx context.Context, dsn string) (Store, error) {
 		pool.Close()
 		return nil, fmt.Errorf("migrate: %w", err)
 	}
+	mode, err := notifyModeFromEnv()
+	if err != nil {
+		pool.Close()
+		return nil, err
+	}
+	if mode == "postgres" {
+		if s.fanout, err = startPGFanout(pool, getenv("LANGSTROTH_RELAY_NOTIFY_DATABASE_URL"), s.notify, s.latestSeq); err != nil {
+			pool.Close()
+			return nil, err
+		}
+	}
 	return s, nil
 }
 
-func (s *postgresStore) Close() error { s.pool.Close(); return nil }
+func (s *postgresStore) Close() error {
+	if s.fanout != nil {
+		s.fanout.stop()
+	}
+	s.pool.Close()
+	return nil
+}
+
+// notifyBackend reports "postgres" while the LISTEN link is up and has
+// proven itself, else "" (the caller then reports "inprocess").
+func (s *postgresStore) notifyBackend() string {
+	if s.fanout != nil && s.fanout.healthy.Load() {
+		return "postgres"
+	}
+	return ""
+}
 
 // Ping round-trips to the database so /v1/health reflects real connectivity
 // (pool exhaustion, a dropped primary, etc.).
@@ -398,10 +425,8 @@ func (s *postgresStore) PruneFriendRequests(ctx context.Context, maxAge time.Dur
 	return ct.RowsAffected(), nil
 }
 
-// subscribeWorkspace / latestSeq satisfy notifyStore (see the memory store).
-func (s *postgresStore) subscribeWorkspace(workspace string) (<-chan uint64, func()) {
-	return s.notify.subscribe(workspace)
-}
+// notifier / latestSeq satisfy notifyStore (see the memory store).
+func (s *postgresStore) notifier() *wsNotifier { return s.notify }
 
 func (s *postgresStore) latestSeq(ctx context.Context, workspace string) (uint64, error) {
 	var seq uint64
@@ -487,30 +512,38 @@ func (s *postgresStore) EnvelopesPage(ctx context.Context, workspace string, aft
 }
 
 func (s *postgresStore) PutCandidate(ctx context.Context, workspace, deviceID string, candidate json.RawMessage) error {
-	if err := s.putDeviceBlob(ctx, "relay_candidates", workspace, deviceID, candidate); err != nil {
+	if _, err := s.putDeviceBlob(ctx, "relay_candidates", workspace, deviceID, candidate); err != nil {
 		return err
 	}
 	return s.capDeviceBlobs(ctx, "relay_candidates", workspace)
 }
 
 // putDeviceBlob upserts a candidate or presence blob, creating the room on
-// its first write (which the room quotas in ctx may refuse).
-func (s *postgresStore) putDeviceBlob(ctx context.Context, table, workspace, deviceID string, blob json.RawMessage) error {
+// its first write (which the room quotas in ctx may refuse). changed reports
+// whether the stored blob differs from the one there before (or there was
+// none); the old row is read in the same statement, before the upsert.
+func (s *postgresStore) putDeviceBlob(ctx context.Context, table, workspace, deviceID string, blob json.RawMessage) (bool, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer tx.Rollback(ctx)
 	if err := s.touchRoomTx(ctx, tx, workspace, 0, 0); err != nil {
-		return err
+		return false, err
 	}
-	if _, err := tx.Exec(ctx,
-		`INSERT INTO `+table+` (workspace, device_id, blob) VALUES ($1, $2, $3)
-		 ON CONFLICT (workspace, device_id) DO UPDATE SET blob = EXCLUDED.blob`,
-		workspace, deviceID, string(blob)); err != nil {
-		return err
+	var changed bool
+	if err := tx.QueryRow(ctx,
+		`WITH old AS (SELECT blob FROM `+table+` WHERE workspace = $1 AND device_id = $2)
+		 INSERT INTO `+table+` (workspace, device_id, blob) VALUES ($1, $2, $3)
+		 ON CONFLICT (workspace, device_id) DO UPDATE SET blob = EXCLUDED.blob
+		 RETURNING (SELECT blob FROM old) IS DISTINCT FROM $3::text`,
+		workspace, deviceID, string(blob)).Scan(&changed); err != nil {
+		return false, err
 	}
-	return tx.Commit(ctx)
+	if err := tx.Commit(ctx); err != nil {
+		return false, err
+	}
+	return changed, nil
 }
 
 // capDeviceBlobs bounds the per-workspace device-blob rows so an attacker can't
@@ -533,8 +566,12 @@ func (s *postgresStore) Candidates(ctx context.Context, workspace string) (map[s
 }
 
 func (s *postgresStore) PutPresence(ctx context.Context, workspace, deviceID string, presence json.RawMessage) error {
-	if err := s.putDeviceBlob(ctx, "relay_presence", workspace, deviceID, presence); err != nil {
+	changed, err := s.putDeviceBlob(ctx, "relay_presence", workspace, deviceID, presence)
+	if err != nil {
 		return err
+	}
+	if changed {
+		s.notify.publishPresence(workspace, presenceEvent{DeviceID: deviceID, State: presenceUpdated, Data: presence})
 	}
 	return s.capDeviceBlobs(ctx, "relay_presence", workspace)
 }

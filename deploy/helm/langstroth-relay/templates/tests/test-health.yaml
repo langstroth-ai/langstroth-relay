@@ -41,4 +41,12 @@ spec:
           code=$(curl -s -o /dev/null -w '%{http_code}' -X POST http://{{ $fullname }}-tunnel:{{ .Values.service.port }}/v1/pair)
           test "$code" = 404
           {{- end }}
+          {{- if include "langstroth-relay.multiSync" . }}
+          # Pairing state lives on relay-pairing only: sync replicas 404 it.
+          curl -fsS http://{{ $fullname }}-pairing:{{ .Values.service.port }}/v1/health
+          code=$(curl -s -o /dev/null -w '%{http_code}' -X POST http://{{ $fullname }}-sync:{{ .Values.service.port }}/v1/pair)
+          test "$code" = 404
+          code=$(curl -s -o /dev/null -w '%{http_code}' http://{{ $fullname }}-pairing:{{ .Values.service.port }}/v1/capabilities)
+          test "$code" = 404
+          {{- end }}
           {{- end }}

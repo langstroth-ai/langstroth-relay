@@ -206,16 +206,16 @@ func TestSQLiteBodiesByteExact(t *testing.T) {
 func TestSQLiteBatchNotifiesOnceWithNewestSeq(t *testing.T) {
 	s := sqliteTestStore(t)
 	ctx := context.Background()
-	ch, cancel := s.subscribeWorkspace("w")
+	sub, cancel := s.notifier().subscribe("w", true, false)
 	defer cancel()
 	items := []EnvelopeAppend{{Body: raw(`1`), DedupKey: "a"}, {Body: raw(`2`), DedupKey: "b"}, {Body: raw(`3`)}}
 	if _, err := s.AppendEnvelopes(ctx, "w", items); err != nil {
 		t.Fatal(err)
 	}
 	select {
-	case seq := <-ch:
-		if seq != 3 {
-			t.Fatalf("woken with seq %d, want 3", seq)
+	case <-sub.wake:
+		if seq, due, _ := sub.take(); !due || seq != 3 {
+			t.Fatalf("woken with seq %d (due %v), want 3", seq, due)
 		}
 	default:
 		t.Fatal("batch did not wake the stream")
@@ -224,7 +224,8 @@ func TestSQLiteBatchNotifiesOnceWithNewestSeq(t *testing.T) {
 		t.Fatal(err)
 	}
 	select {
-	case seq := <-ch:
+	case <-sub.wake:
+		seq, _, _ := sub.take()
 		t.Fatalf("an all-duplicate batch woke the stream (seq %d)", seq)
 	default:
 	}
