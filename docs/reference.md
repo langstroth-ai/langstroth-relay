@@ -480,7 +480,9 @@ a list with none this relay serves gets `400`.
 relay announces it `connected` and `disconnected`. That changes what other
 members see, so it needs write access to the workspace (the write guard) on
 top of read access (`403` otherwise). A relay that stops without closing
-its streams announces nothing: keep a timeout on presence as the backstop.
+its streams announces nothing on its own: with Postgres fan-out the other
+relays announce its devices `disconnected` once it has been silent for 60 s;
+keep a timeout on presence as the backstop.
 
 To start from a complete picture, open the stream, wait for `: connected`,
 then `GET /presence` and `GET /envelopes?after=`: a change made after the
@@ -507,8 +509,14 @@ behind a transaction-pooling PgBouncer it hears nothing, the probe fails
 listener. After any gap in listening, every local stream gets its head seq
 and a presence `resync`. A token revocation through one relay's admin API
 also drops the others' token caches over the same channel. `connected` and
-`disconnected` are counted per relay process: a device with streams on two
-instances is announced `disconnected` when either closes its last one.
+`disconnected` follow the device across instances: each relay tracks which
+instances hold a stream naming the device, so `connected` comes when the
+first opens and `disconnected` only when none is left (a phone that
+reconnects through another instance is not reported offline when the one it
+left notices the dead socket later). Relays send a heartbeat every 20 s; an
+instance silent for 60 s (it crashed) loses its streams, which are then
+announced `disconnected`. A relay that (re)connects its listener asks the
+others to re-announce theirs.
 
 ## Pairing codes
 

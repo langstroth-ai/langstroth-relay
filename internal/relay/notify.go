@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"sync"
+	"time"
 )
 
 // wsNotifier is the per-workspace pub-sub behind GET /v1/workspaces/{id}/events.
@@ -32,7 +33,21 @@ type wsNotifier struct {
 	// onInvalidate, when set, drops this process's cached token admissions;
 	// called when another process announces a revocation. Guarded by mu.
 	onInvalidate func()
+
+	// holders tracks, per workspace and device, which relay processes hold a
+	// stream that named the device (localOrigin for this one), and when each
+	// last confirmed it. Subscribers hear "connected" when the first holder
+	// appears and "disconnected" only when the last one goes, so a device
+	// that reconnects through another relay is not reported offline when the
+	// relay it left notices the dead socket later. Guarded by mu.
+	holders map[string]map[string]map[string]time.Time
+	// originSeen is when each other relay process was last heard from; one
+	// silent for too long (it crashed) loses its holds. Guarded by mu.
+	originSeen map[string]time.Time
 }
+
+// localOrigin names this relay process in holders.
+const localOrigin = ""
 
 // setOnInvalidate registers what a revocation announced by another relay
 // process runs here.
@@ -147,16 +162,148 @@ func (n *wsNotifier) publish(workspace string, seq uint64) {
 }
 
 // publishPresence delivers a presence event to every presence subscriber of
-// workspace, here and on the other relay processes. Non-blocking.
+// workspace, here and on the other relay processes. Non-blocking. A
+// "connected" or "disconnected" is always sent to the other processes (they
+// track holders per process) but reaches local subscribers only when it
+// changes whether any process holds the device.
 func (n *wsNotifier) publishPresence(workspace string, pe presenceEvent) {
 	if len(pe.Data) > presenceInlineMax {
 		pe.Data = nil
 	}
 	ev := hubEvent{presence: &pe}
-	n.deliver(workspace, ev)
+	if presenceKind(pe.State) != "stream" || n.hold(workspace, pe.DeviceID, localOrigin, pe.State == presenceConnected, time.Now()) {
+		n.deliver(workspace, ev)
+	}
 	if n.forward != nil {
 		n.forward(workspace, ev)
 	}
+}
+
+// deliverRemote hands a presence event from another relay process (origin)
+// to local subscribers, gating "connected"/"disconnected" on the holders.
+func (n *wsNotifier) deliverRemote(workspace, origin string, pe presenceEvent, now time.Time) {
+	if presenceKind(pe.State) == "stream" && !n.hold(workspace, pe.DeviceID, origin, pe.State == presenceConnected, now) {
+		return
+	}
+	n.deliver(workspace, hubEvent{presence: &pe})
+}
+
+// hold records that origin now holds (or no longer holds) a stream naming
+// device, and reports whether that changed if any process holds it.
+func (n *wsNotifier) hold(workspace, device, origin string, on bool, now time.Time) bool {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	devs := n.holders[workspace]
+	set := devs[device]
+	before := len(set) > 0
+	if on {
+		if n.holders == nil {
+			n.holders = map[string]map[string]map[string]time.Time{}
+		}
+		if devs == nil {
+			devs = map[string]map[string]time.Time{}
+			n.holders[workspace] = devs
+		}
+		if set == nil {
+			set = map[string]time.Time{}
+			devs[device] = set
+		}
+		set[origin] = now
+	} else if set != nil {
+		delete(set, origin)
+		if len(set) == 0 {
+			delete(devs, device)
+			if len(devs) == 0 {
+				delete(n.holders, workspace)
+			}
+		}
+	}
+	return before != (len(set) > 0)
+}
+
+// seen notes that another relay process was heard from, and reports whether
+// it is new (never heard from, or dropped as silent).
+func (n *wsNotifier) seen(origin string, now time.Time) bool {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.originSeen == nil {
+		n.originSeen = map[string]time.Time{}
+	}
+	_, known := n.originSeen[origin]
+	n.originSeen[origin] = now
+	return !known
+}
+
+// confirmHolds marks every hold origin has in workspace ("" for all
+// workspaces) as confirmed now: it asked for a resync, so what it holds
+// there is unknown and is kept rather than dropped.
+func (n *wsNotifier) confirmHolds(workspace, origin string, now time.Time) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	for ws, devs := range n.holders {
+		if workspace != "" && ws != workspace {
+			continue
+		}
+		for _, set := range devs {
+			if _, ok := set[origin]; ok {
+				set[origin] = now
+			}
+		}
+	}
+}
+
+// pruneHolds drops the holds of other relay processes that are gone: one not
+// heard from since silentBefore, or a hold not confirmed since staleBefore
+// (zero: none). Subscribers hear "disconnected" for every device that no
+// process holds any more.
+func (n *wsNotifier) pruneHolds(silentBefore, staleBefore time.Time) {
+	type wd struct{ ws, dev string }
+	var gone []wd
+	n.mu.Lock()
+	for o, t := range n.originSeen {
+		if t.Before(silentBefore) {
+			delete(n.originSeen, o)
+		}
+	}
+	for ws, devs := range n.holders {
+		for dev, set := range devs {
+			for o, t := range set {
+				if o == localOrigin {
+					continue
+				}
+				if _, alive := n.originSeen[o]; !alive || t.Before(staleBefore) {
+					delete(set, o)
+				}
+			}
+			if len(set) == 0 {
+				delete(devs, dev)
+				gone = append(gone, wd{ws, dev})
+			}
+		}
+		if len(devs) == 0 {
+			delete(n.holders, ws)
+		}
+	}
+	n.mu.Unlock()
+	for _, g := range gone {
+		n.deliver(g.ws, hubEvent{presence: &presenceEvent{DeviceID: g.dev, State: presenceDisconnected}})
+	}
+}
+
+// localHolds lists the workspace and device of every stream this process
+// holds that named its device, for re-announcing to the other processes.
+func (n *wsNotifier) localHolds() [][2]string {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	var out [][2]string
+	for ws, devs := range n.holders {
+		for dev, set := range devs {
+			if _, ok := set[localOrigin]; ok {
+				out = append(out, [2]string{ws, dev})
+			}
+		}
+	}
+	return out
 }
 
 // publishInvalidate tells the other relay processes to drop their cached

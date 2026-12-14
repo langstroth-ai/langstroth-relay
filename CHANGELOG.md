@@ -31,7 +31,10 @@ Additive: `/v1` and `hrt1` formats for existing routes are unchanged.
   `"notify":"postgres"`; behind a transaction-pooling PgBouncer, point
   `LANGSTROTH_RELAY_NOTIFY_DATABASE_URL` at a direct connection. A token
   revocation through one relay's admin API now reaches the others' caches at
-  once too.
+  once too. A device's `connected` and `disconnected` follow it across
+  relays: `disconnected` comes only when no relay holds a stream for it, and
+  a relay that stops without closing its streams has them dropped after
+  60 s without a heartbeat.
 - **Chart: several relay-sync replicas on Postgres.** `sync.replicas` above 1
   renders with a database and an ingress or HTTPRoute: the replicas roll,
   and one new relay-pairing pod serves `/v1/pair`, `/v1/mailboxes` and

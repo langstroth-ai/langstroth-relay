@@ -3,6 +3,7 @@ package relay
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -10,6 +11,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5"
 )
 
 // Cross-process fan-out over Postgres LISTEN/NOTIFY (notify_postgres.go).
@@ -150,6 +153,34 @@ func TestPG_TypedStreamAcrossRelays(t *testing.T) {
 	}
 }
 
+// A phone that reconnects through the other relay stays connected when the
+// relay it left closes its old stream late.
+func TestPG_ReconnectThroughAnotherRelayStaysConnected(t *testing.T) {
+	a := pgStore(t)
+	b := secondPGStore(t)
+	waitFanout(t, a, b)
+	baseA, baseB := eventServer(t, a), eventServer(t, b)
+	s := openStream(t, baseB, "?types=presence")
+	s.next()
+	old := openStream(t, baseA, "?device=phone-1")
+	old.next()
+	if pe := s.presence(); pe.DeviceID != "phone-1" || pe.State != presenceConnected {
+		t.Fatalf("connected: %+v", pe)
+	}
+	cur := openStream(t, baseB, "?device=phone-1")
+	cur.next()
+	old.close() // relay A notices the dead socket after the reconnect
+	time.Sleep(500 * time.Millisecond)
+	putPresence(t, baseA, "marker", `1`)
+	if pe := s.presence(); pe.DeviceID != "marker" {
+		t.Fatalf("a device connected through relay B was reported as %+v", pe)
+	}
+	cur.close()
+	if pe := s.presence(); pe.DeviceID != "phone-1" || pe.State != presenceDisconnected {
+		t.Fatalf("disconnected: %+v", pe)
+	}
+}
+
 // LANGSTROTH_RELAY_NOTIFY=inprocess turns the fan-out off, and says so.
 func TestPG_NotifyInprocess(t *testing.T) {
 	t.Setenv("LANGSTROTH_RELAY_NOTIFY", "inprocess")
@@ -166,12 +197,7 @@ func TestPG_NotifyUnprovenListenerReportsInprocess(t *testing.T) {
 	if dsn == "" {
 		t.Skip("set TEST_DATABASE_URL to run Postgres integration tests")
 	}
-	u, err := url.Parse(dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	u.Path = "/postgres"
-	t.Setenv("LANGSTROTH_RELAY_NOTIFY_DATABASE_URL", u.String())
+	t.Setenv("LANGSTROTH_RELAY_NOTIFY_DATABASE_URL", otherDatabaseURL(t, dsn))
 	old := pgProbeTimeout
 	pgProbeTimeout = 300 * time.Millisecond
 	t.Cleanup(func() { pgProbeTimeout = old })
@@ -179,6 +205,45 @@ func TestPG_NotifyUnprovenListenerReportsInprocess(t *testing.T) {
 	time.Sleep(time.Second)
 	if got := notifyBackendOf(a); got != "inprocess" {
 		t.Fatalf("an unproven listener reported %q", got)
+	}
+}
+
+// otherDatabaseURL returns dsn pointed at a database other than the one it
+// names, which every Postgres has: "postgres", or "template1" when dsn
+// already names "postgres" (the default of the stock image).
+func otherDatabaseURL(t *testing.T, dsn string) string {
+	t.Helper()
+	u, err := url.Parse(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := pgx.ParseConfig(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := "postgres"
+	if cfg.Database == other {
+		other = "template1"
+	}
+	q := u.Query()
+	if q.Has("dbname") {
+		q.Set("dbname", other)
+		u.RawQuery = q.Encode()
+	}
+	u.Path = "/" + other
+	return u.String()
+}
+
+func TestOtherDatabaseURL(t *testing.T) {
+	for dsn, want := range map[string]string{
+		"postgres://u:p@h:5432/relay":                    "postgres://u:p@h:5432/postgres",
+		"postgres://u:p@h:5432/postgres":                 "postgres://u:p@h:5432/template1",
+		"postgres://u:p@h:5432/postgres?sslmode=disable": "postgres://u:p@h:5432/template1?sslmode=disable",
+		"postgres://u:p@h:5432/x?dbname=postgres":        "postgres://u:p@h:5432/template1?dbname=template1",
+	} {
+		if got := otherDatabaseURL(t, dsn); got != want {
+			t.Errorf("%s: %s, want %s", dsn, got, want)
+		}
 	}
 }
 
@@ -319,5 +384,137 @@ func BenchmarkPG_CrossProcessWake(b *testing.B) {
 		case <-time.After(5 * time.Second):
 			b.Fatal("no wake")
 		}
+	}
+}
+
+// streamFrames drains sub and returns the presence frames as "device:state".
+func streamFrames(sub *wsSub) []string {
+	select {
+	case <-sub.wake:
+	default:
+		return nil
+	}
+	_, _, pres := sub.take()
+	var out []string
+	for _, pe := range pres {
+		out = append(out, pe.DeviceID+":"+pe.State)
+	}
+	return out
+}
+
+func remoteStream(origin, device, state string) string {
+	return fmt.Sprintf(`{"o":%q,"w":"w","p":{"deviceId":%q,"state":%q}}`, origin, device, state)
+}
+
+// A device that reconnects through another relay is held by both until the
+// first notices the dead socket: its late "disconnected" must not reach
+// subscribers while the device is still connected elsewhere.
+func TestFanoutStreamHeldAcrossProcesses(t *testing.T) {
+	hub := newWSNotifier()
+	f := &pgFanout{origin: "c", hub: hub, pending: map[string]*pgPendingWS{}, kick: make(chan struct{}, 1)}
+	sub, cancel := hub.subscribe("w", false, true)
+	defer cancel()
+
+	f.handle(remoteStream("a", "phone", presenceConnected))
+	if got := streamFrames(sub); len(got) != 1 || got[0] != "phone:connected" {
+		t.Fatalf("first connect: %v", got)
+	}
+	f.handle(remoteStream("b", "phone", presenceConnected)) // reconnected through b
+	f.handle(remoteStream("a", "phone", presenceDisconnected))
+	if got := streamFrames(sub); got != nil {
+		t.Fatalf("a device still connected through another relay was announced: %v", got)
+	}
+	f.handle(remoteStream("b", "phone", presenceDisconnected))
+	if got := streamFrames(sub); len(got) != 1 || got[0] != "phone:disconnected" {
+		t.Fatalf("last disconnect: %v", got)
+	}
+
+	// The same between this process and another.
+	hub.publishPresence("w", presenceEvent{DeviceID: "tab", State: presenceConnected})
+	f.handle(remoteStream("a", "tab", presenceConnected))
+	hub.publishPresence("w", presenceEvent{DeviceID: "tab", State: presenceDisconnected})
+	if got := streamFrames(sub); len(got) != 1 || got[0] != "tab:connected" {
+		t.Fatalf("local and remote holds: %v", got)
+	}
+	// Out of order (the old relay's disconnect arrives first) still ends right.
+	f.handle(remoteStream("a", "tab", presenceDisconnected))
+	f.handle(remoteStream("b", "tab", presenceConnected))
+	if got := streamFrames(sub); len(got) != 1 || got[0] != "tab:connected" {
+		t.Fatalf("out of order: %v", got)
+	}
+}
+
+// A relay that crashed never says "disconnected": once it has been silent
+// for pgOriginTTL its holds go, and a relay that keeps sending heartbeats
+// keeps its own.
+func TestFanoutDropsHoldsOfSilentProcesses(t *testing.T) {
+	hub := newWSNotifier()
+	f := &pgFanout{origin: "c", hub: hub, pending: map[string]*pgPendingWS{}, kick: make(chan struct{}, 1)}
+	f.healthy.Store(true)
+	sub, cancel := hub.subscribe("w", false, true)
+	defer cancel()
+	f.handle(remoteStream("a", "phone", presenceConnected))
+	f.handle(remoteStream("b", "tab", presenceConnected))
+	streamFrames(sub)
+
+	f.tick(time.Now().Add(pgOriginTTL / 2))
+	if got := streamFrames(sub); got != nil {
+		t.Fatalf("holds dropped too early: %v", got)
+	}
+	if d := strings.Join(f.drain(), ","); !strings.Contains(d, `"hb":true`) {
+		t.Fatalf("no heartbeat sent: %s", d)
+	}
+	hub.seen("b", time.Now().Add(pgOriginTTL)) // b's heartbeat arrives later
+	f.tick(time.Now().Add(pgOriginTTL + time.Second))
+	if got := streamFrames(sub); len(got) != 1 || got[0] != "phone:disconnected" {
+		t.Fatalf("silent relay's holds: %v", got)
+	}
+}
+
+// After a gap in listening a relay asks the others to re-announce; holds not
+// re-announced within a heartbeat go.
+func TestFanoutHoldsAfterListenGap(t *testing.T) {
+	hub := newWSNotifier()
+	f := &pgFanout{origin: "c", hub: hub, pending: map[string]*pgPendingWS{}, kick: make(chan struct{}, 1)}
+	f.healthy.Store(true)
+	sub, cancel := hub.subscribe("w", false, true)
+	defer cancel()
+	f.handle(remoteStream("a", "phone", presenceConnected))
+	f.handle(remoteStream("a", "tab", presenceConnected))
+	streamFrames(sub)
+
+	time.Sleep(2 * time.Millisecond)
+	f.flag(func() { f.askHolds, f.syncAt = true, time.Now() })
+	if d := strings.Join(f.drain(), ","); !strings.Contains(d, `"q":true`) {
+		t.Fatalf("no re-announce request sent: %s", d)
+	}
+	time.Sleep(2 * time.Millisecond)
+	f.handle(remoteStream("a", "tab", presenceConnected)) // a still holds tab
+	f.tick(time.Now().Add(pgHeartbeat))
+	if got := streamFrames(sub); len(got) != 1 || got[0] != "phone:disconnected" {
+		t.Fatalf("after re-announce: %v", got)
+	}
+}
+
+// A request to re-announce is answered with this process's holds, and a
+// process heard from for the first time is asked for its own.
+func TestFanoutAnswersHoldRequests(t *testing.T) {
+	hub := newWSNotifier()
+	f := &pgFanout{origin: "c", hub: hub, pending: map[string]*pgPendingWS{}, kick: make(chan struct{}, 1)}
+	hub.forward = f.enqueue
+	hub.publishPresence("w", presenceEvent{DeviceID: "phone", State: presenceConnected})
+	f.drain()
+	f.handle(`{"o":"x","q":true}`)
+	d := strings.Join(f.drain(), ",")
+	if !strings.Contains(d, `"deviceId":"phone","state":"connected"`) || strings.Contains(d, `"q":true`) {
+		t.Fatalf("re-announce: %s", d)
+	}
+	f.handle(`{"o":"y","hb":true}`)
+	if d := strings.Join(f.drain(), ","); !strings.Contains(d, `"q":true`) {
+		t.Fatalf("a new relay was not asked for its holds: %s", d)
+	}
+	f.handle(`{"o":"y","hb":true}`)
+	if d := f.drain(); len(d) != 0 {
+		t.Fatalf("a known relay was asked again: %v", d)
 	}
 }

@@ -41,6 +41,15 @@ import (
 // for the listener in that case. After any gap in listening, every local
 // stream is woken (head seq, presence "resync"), since events may have been
 // missed.
+//
+// "connected" and "disconnected" are per process: a device that reconnects
+// through another relay is held by both until the first one notices the dead
+// socket. Each process therefore tracks which processes hold each device
+// (wsNotifier.holders) and tells its subscribers "disconnected" only when none
+// does. To keep that picture whole, every process sends a heartbeat every
+// pgHeartbeat (one that falls silent for pgOriginTTL, because it crashed,
+// loses its holds), and a process that starts listening asks the others to
+// re-announce theirs (holds not re-announced within a heartbeat are dropped).
 
 const (
 	pgNotifyChannel = "langstroth_relay_events"
@@ -59,6 +68,13 @@ const (
 // variable so tests can shorten it).
 var pgProbeTimeout = 5 * time.Second
 
+// pgHeartbeat is how often a process tells the others it is alive; one not
+// heard from for pgOriginTTL loses its device holds. Variables for tests.
+var (
+	pgHeartbeat = 20 * time.Second
+	pgOriginTTL = 3 * pgHeartbeat
+)
+
 // notifyModeFromEnv reads LANGSTROTH_RELAY_NOTIFY: "postgres" (the default
 // with the Postgres store) or "inprocess" (no cross-process fan-out).
 func notifyModeFromEnv() (string, error) {
@@ -73,14 +89,16 @@ func notifyModeFromEnv() (string, error) {
 }
 
 // pgWire is one NOTIFY payload. Exactly one of S (with W), P (with W),
-// R (with W), C or Probe is set.
+// R (with W), C, HB, Q or Probe is set.
 type pgWire struct {
-	O     string         `json:"o"`           // origin: the sending process
-	W     string         `json:"w,omitempty"` // workspace
-	S     uint64         `json:"s,omitempty"` // env: newest seq
-	P     *presenceEvent `json:"p,omitempty"` // a presence event
-	R     bool           `json:"r,omitempty"` // presence resync for W
-	C     bool           `json:"c,omitempty"` // drop cached token admissions
+	O     string         `json:"o"`            // origin: the sending process
+	W     string         `json:"w,omitempty"`  // workspace
+	S     uint64         `json:"s,omitempty"`  // env: newest seq
+	P     *presenceEvent `json:"p,omitempty"`  // a presence event
+	R     bool           `json:"r,omitempty"`  // presence resync for W
+	C     bool           `json:"c,omitempty"`  // drop cached token admissions
+	HB    bool           `json:"hb,omitempty"` // heartbeat: the sender is alive
+	Q     bool           `json:"q,omitempty"`  // re-announce the devices you hold
 	Probe string         `json:"probe,omitempty"`
 }
 
@@ -106,6 +124,9 @@ type pgFanout struct {
 	pending    map[string]*pgPendingWS
 	nPres      int
 	invalidate bool
+	heartbeat  bool
+	askHolds   bool
+	syncAt     time.Time // when the listener last (re)started; zero once pruned
 	kick       chan struct{}
 
 	sent, received, sendErrors atomic.Uint64 // for tests and logs
@@ -189,8 +210,8 @@ func (f *pgFanout) enqueue(workspace string, ev hubEvent) {
 // drain takes the queue and renders it as NOTIFY payloads.
 func (f *pgFanout) drain() []string {
 	f.mu.Lock()
-	pending, inval := f.pending, f.invalidate
-	f.pending, f.invalidate, f.nPres = map[string]*pgPendingWS{}, false, 0
+	pending, inval, hb, ask := f.pending, f.invalidate, f.heartbeat, f.askHolds
+	f.pending, f.invalidate, f.nPres, f.heartbeat, f.askHolds = map[string]*pgPendingWS{}, false, 0, false, false
 	f.mu.Unlock()
 	var out []string
 	add := func(w pgWire) {
@@ -214,6 +235,12 @@ func (f *pgFanout) drain() []string {
 	if inval {
 		add(pgWire{C: true})
 	}
+	if hb {
+		add(pgWire{HB: true})
+	}
+	if ask {
+		add(pgWire{Q: true})
+	}
 	for ws, p := range pending {
 		if p.seq > 0 {
 			add(pgWire{W: ws, S: p.seq})
@@ -229,12 +256,47 @@ func (f *pgFanout) drain() []string {
 	return out
 }
 
+// flag sets one of the queue's flags and wakes the sender.
+func (f *pgFanout) flag(set func()) {
+	f.mu.Lock()
+	set()
+	f.mu.Unlock()
+	select {
+	case f.kick <- struct{}{}:
+	default:
+	}
+}
+
+// tick sends the heartbeat and drops the holds of processes that are gone:
+// silent past pgOriginTTL, or not re-announced within a heartbeat of this
+// listener (re)starting.
+func (f *pgFanout) tick(now time.Time) {
+	// While not listening nothing is heard from anyone: keep what is known
+	// until the listener is back and the others have re-announced.
+	healthy := f.healthy.Load()
+	var stale time.Time
+	f.flag(func() {
+		f.heartbeat = true
+		if healthy && !f.syncAt.IsZero() && now.Sub(f.syncAt) >= pgHeartbeat {
+			stale, f.syncAt = f.syncAt, time.Time{}
+		}
+	})
+	if healthy {
+		f.hub.pruneHolds(now.Add(-pgOriginTTL), stale)
+	}
+}
+
 func (f *pgFanout) sendLoop() {
 	defer f.wg.Done()
+	ticker := time.NewTicker(pgHeartbeat)
+	defer ticker.Stop()
 	for {
 		select {
 		case <-f.ctx.Done():
 			return
+		case now := <-ticker.C:
+			f.tick(now)
+			continue
 		case <-f.kick:
 		}
 		payloads := f.drain()
@@ -312,7 +374,9 @@ func (f *pgFanout) listenOnce() error {
 		f.handle(n.Payload)
 	}
 	// Anything published by others while this process wasn't listening is
-	// lost: wake every local stream so its client re-reads.
+	// lost: wake every local stream so its client re-reads, and ask the
+	// others which devices they hold (holds they don't re-announce go).
+	f.flag(func() { f.askHolds, f.syncAt = true, time.Now() })
 	f.hub.resyncLocal(f.ctx, f.latest)
 	for {
 		n, err := conn.WaitForNotification(f.ctx)
@@ -329,15 +393,32 @@ func (f *pgFanout) handle(payload string) {
 	if err := json.Unmarshal([]byte(payload), &w); err != nil || w.O == f.origin || w.O == "" || w.Probe != "" {
 		return
 	}
-	f.received.Add(1)
+	if !w.HB && !w.Q {
+		f.received.Add(1) // events, not the processes' bookkeeping
+	}
+	now := time.Now()
+	if f.hub.seen(w.O, now) && !w.Q {
+		// A process this one has not heard from (or had given up on): ask
+		// what it holds, since its earlier announcements may have been missed.
+		f.flag(func() { f.askHolds = true })
+	}
 	switch {
 	case w.C:
 		f.hub.invalidateLocal()
+	case w.HB:
+	case w.Q:
+		// Another process (re)started listening: re-announce what this one
+		// holds. Its subscribers hear only what changes for them.
+		for _, h := range f.hub.localHolds() {
+			f.enqueue(h[0], hubEvent{presence: &presenceEvent{DeviceID: h[1], State: presenceConnected}})
+		}
 	case w.W == "" || len(w.W) > maxWorkspaceIDLen:
 		return
 	case w.S > 0:
 		f.hub.deliver(w.W, hubEvent{env: true, seq: w.S})
 	case w.R:
+		// The sender lost track of what it sent for W: keep its holds there.
+		f.hub.confirmHolds(w.W, w.O, now)
 		f.hub.deliver(w.W, hubEvent{presence: &presenceEvent{State: presenceResync}})
 	case w.P != nil:
 		pe := *w.P
@@ -349,6 +430,6 @@ func (f *pgFanout) handle(payload string) {
 		if pe.DeviceID == "" || len(pe.DeviceID) > maxDeviceIDLen || len(pe.Data) > presenceInlineMax {
 			return
 		}
-		f.hub.deliver(w.W, hubEvent{presence: &pe})
+		f.hub.deliverRemote(w.W, w.O, pe, now)
 	}
 }
