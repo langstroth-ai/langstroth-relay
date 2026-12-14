@@ -35,7 +35,7 @@ func TestCapabilitiesNeedNoTokenAndDescribeTheRelay(t *testing.T) {
 	if m["batchPush"] != true || m["notify"] != "inprocess" {
 		t.Fatalf("features: %s", body)
 	}
-	if types, _ := m["sseTypes"].([]any); len(types) != 1 || types[0] != "env" {
+	if types, _ := m["sseTypes"].([]any); len(types) != 2 || types[0] != "env" || types[1] != "presence" {
 		t.Fatalf("sseTypes: %s", body)
 	}
 	lim, _ := m["limits"].(map[string]any)
@@ -68,6 +68,11 @@ func TestCapabilitiesFollowTheStore(t *testing.T) {
 	if m["batchPush"] != false || m["notify"] != "none" {
 		t.Fatalf("plain store: %s", body)
 	}
+	// A store that can't push serves the envelope nudge only (the stream
+	// still opens, with keep-alives), so presence is not advertised.
+	if types, _ := m["sseTypes"].([]any); len(types) != 1 || types[0] != "env" {
+		t.Fatalf("plain store sseTypes: %s", body)
+	}
 	if strings.Contains(body, "batchMaxEnvelopes") {
 		t.Fatalf("batch limit advertised without batch push: %s", body)
 	}
@@ -84,7 +89,7 @@ func TestCapabilitiesOnTheSQLiteStore(t *testing.T) {
 	s := New(Options{Store: sqliteTestStore(t), Entitlement: entitlementPolicy{kind: entOpen}})
 	h := s.Handler()
 	_, m, body := getCapabilities(t, h)
-	if m["batchPush"] != true || m["notify"] != "inprocess" {
+	if m["batchPush"] != true || m["notify"] != "inprocess" || !strings.Contains(body, `"sseTypes":["env","presence"]`) {
 		t.Fatalf("sqlite store: %s", body)
 	}
 	if !strings.Contains(body, `"batchMaxEnvelopes":100`) {

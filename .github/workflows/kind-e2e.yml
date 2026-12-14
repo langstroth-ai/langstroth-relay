@@ -1,8 +1,9 @@
 name: kind-e2e
 
 # Builds the non-root relay image, installs the Helm chart on kind in both
-# topologies (split with Postgres, single with the memory store) under Pod
-# Security "restricted", and runs the chart's tests.
+# topologies (split with Postgres, single with the memory store, and split
+# with two relay-sync replicas) under Pod Security "restricted", and runs the
+# chart's tests.
 on:
   push:
     branches: [main]
@@ -47,8 +48,9 @@ jobs:
           refuse t $c $pub --set clientIP.trustedProxies[0]=10.0.0.5/32 --set metrics.token.existingSecret=m
           refuse t $c $pub --set ingress.tls.secretName=t --set metrics.token.existingSecret=m
           refuse t $c $pub --set ingress.tls.secretName=t --set clientIP.trustedProxies[0]=10.0.0.5/32
-          # Must refuse: split topology without a database; relay-sync HA
-          # (unsupported in 2.0); the dev Postgres without its Secret.
+          # Must refuse: split topology without a database; several relay-sync
+          # replicas without an ingress or httpRoute (pairing routes need the
+          # one relay-pairing pod); the dev Postgres without its Secret.
           refuse t $c --set topology=split
           refuse t $c --set externalDatabase.url=postgres://u:p@db:5432/r --set sync.replicas=2
           refuse t $c --set externalDatabase.url=postgres://u:p@db:5432/r --set sync.autoscaling.enabled=true
@@ -100,7 +102,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        values: [split-postgres-values.yaml, single-memory-values.yaml, bundled-values.yaml]
+        values: [split-postgres-values.yaml, split-postgres-ha-values.yaml, single-memory-values.yaml, bundled-values.yaml]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
@@ -145,9 +147,13 @@ jobs:
           openssl x509 -req -in $d/tls.csr -CA $d/ca.crt -CAkey $d/ca.key -CAcreateserial -days 2 -extfile $d/ext -out $d/tls.crt
           kubectl -n langstroth-relay create secret generic relay-postgres-tls \
             --from-file=$d/tls.crt --from-file=$d/tls.key --from-file=$d/ca.crt
-          # Settings delivered as files (LANGSTROTH_RELAY_SECRETS_DIR).
+          # Settings delivered as files (LANGSTROTH_RELAY_SECRETS_DIR), and
+          # the same metrics token as the chart's own Secret (needed with an
+          # Ingress, split-postgres-ha-values.yaml).
+          MT=$(openssl rand -hex 16)
           kubectl -n langstroth-relay create secret generic relay-env \
-            --from-literal=LANGSTROTH_RELAY_METRICS_TOKEN="$(openssl rand -hex 16)"
+            --from-literal=LANGSTROTH_RELAY_METRICS_TOKEN="$MT"
+          kubectl -n langstroth-relay create secret generic relay-metrics --from-literal=token="$MT"
           helm install langstroth-relay deploy/helm/langstroth-relay -n langstroth-relay \
             --set config.existingSecret=relay-env \
             -f deploy/helm/langstroth-relay/ci/${{ matrix.values }} --wait --timeout 5m
@@ -155,7 +161,7 @@ jobs:
         run: helm test langstroth-relay -n langstroth-relay --logs
       - name: metrics and health through the Service
         run: |
-          svc=$(kubectl -n langstroth-relay get svc -l app.kubernetes.io/component!=postgres -o jsonpath='{.items[0].metadata.name}')
+          svc=$(kubectl -n langstroth-relay get svc -l 'app.kubernetes.io/component!=postgres,app.kubernetes.io/component!=pairing' -o jsonpath='{.items[0].metadata.name}')
           kubectl -n langstroth-relay port-forward svc/$svc 8443:8443 &
           for i in $(seq 30); do curl -fsS http://127.0.0.1:8443/v1/health && break; sleep 1; done
           # The metrics token came from the mounted secrets directory: without
@@ -164,8 +170,39 @@ jobs:
           test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8443/metrics)" != 200
           curl -fsS -H "Authorization: Bearer $tok" http://127.0.0.1:8443/metrics | grep -q relay_requests_total
           # No secret reaches the pod environment.
-          pod=$(kubectl -n langstroth-relay get pod -l app.kubernetes.io/name=langstroth-relay,app.kubernetes.io/component!=postgres -o jsonpath='{.items[0].metadata.name}')
+          pod=$(kubectl -n langstroth-relay get pod -l 'app.kubernetes.io/name=langstroth-relay,app.kubernetes.io/component!=postgres,app.kubernetes.io/component!=pairing' -o jsonpath='{.items[0].metadata.name}')
           if kubectl -n langstroth-relay get pod "$pod" -o yaml | grep -q secretKeyRef; then echo "::error::secret in env"; exit 1; fi
+      - name: events wake streams across relay-sync replicas
+        if: matrix.values == 'split-postgres-ha-values.yaml'
+        run: |
+          set -e
+          ns=langstroth-relay
+          pods=($(kubectl -n $ns get pod -l app.kubernetes.io/component=sync -o jsonpath='{.items[*].metadata.name}'))
+          test "${#pods[@]}" = 2
+          kubectl -n $ns port-forward pod/${pods[0]} 18441:8443 &
+          kubectl -n $ns port-forward pod/${pods[1]} 18442:8443 &
+          # Each replica proves its listener before it reports postgres.
+          for p in 18441 18442; do
+            ok=
+            for i in $(seq 60); do
+              if curl -fsS http://127.0.0.1:$p/v1/capabilities 2>/dev/null | grep -q '"notify":"postgres"'; then ok=1; break; fi
+              sleep 1
+            done
+            test -n "$ok" || { curl -sS http://127.0.0.1:$p/v1/capabilities; echo "::error::replica on $p never reported notify postgres"; exit 1; }
+          done
+          ws=e2e-fanout; ev=$(mktemp)
+          curl -sN --max-time 120 "http://127.0.0.1:18441/v1/workspaces/$ws/events?types=env,presence" > "$ev" &
+          for i in $(seq 40); do grep -q 'seq' "$ev" && break; sleep 0.25; done
+          # Through the other replica: an envelope, a presence slot, and a
+          # device stream that opens and closes.
+          curl -fsS -X POST -H 'Content-Type: application/json' -d '{"ct":"e2e"}' http://127.0.0.1:18442/v1/workspaces/$ws/envelopes
+          curl -fsS -X POST -H 'Content-Type: application/json' -d '{"device_id":"e2e-dev","data":{"on":true}}' http://127.0.0.1:18442/v1/workspaces/$ws/presence
+          curl -sN --max-time 3 "http://127.0.0.1:18442/v1/workspaces/$ws/events?types=presence&device=e2e-phone" >/dev/null || true
+          for want in 'data: {"seq":1}' '"deviceId":"e2e-dev","state":"updated"' '"deviceId":"e2e-phone","state":"connected"' '"deviceId":"e2e-phone","state":"disconnected"'; do
+            ok=
+            for i in $(seq 40); do grep -qF "$want" "$ev" && { ok=1; break; }; sleep 0.25; done
+            test -n "$ok" || { cat "$ev"; echo "::error::no $want on the other replica"; exit 1; }
+          done
       - name: bundled Postgres backup and restore
         if: matrix.values == 'bundled-values.yaml'
         run: |

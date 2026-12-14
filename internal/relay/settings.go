@@ -31,6 +31,8 @@ var relaySettingGroups = []settingGroup{
 		{"LANGSTROTH_RELAY_DATA_DIR", "unset", "SQLite store: the database relay.db (mode 0600) in this directory (created mode 0700), one relay per directory. A relay-state.json from the memory store found here is imported once into an empty relay.db. The Alpine image sets /data."},
 		{"LANGSTROTH_RELAY_STORE", "unset", "memory: keep everything in memory, lost on restart (throwaway dev and test relays). Refused with DATABASE_URL or LANGSTROTH_RELAY_DATA_DIR. Unset with neither of those: the relay refuses to start."},
 		{"LANGSTROTH_RELAY_REQUIRE_DB", "off", "1/true/yes/on: refuse to start without DATABASE_URL instead of using a local store."},
+		{"LANGSTROTH_RELAY_NOTIFY", "postgres", "With DATABASE_URL: postgres wakes event streams on every relay sharing the database (LISTEN/NOTIFY), so relay-sync can run several replicas; inprocess wakes only the streams of the relay that took the write. Any other value stops the relay."},
+		{"LANGSTROTH_RELAY_NOTIFY_DATABASE_URL", "unset (DATABASE_URL)", "A direct (session) Postgres connection for LISTEN, when DATABASE_URL goes through a transaction-pooling PgBouncer, where LISTEN receives nothing."},
 		{"LANGSTROTH_RELAY_SECRETS_DIR", "unset", "Directory of one file per setting (file name = variable name). A setting unset in the environment is read from <NAME>_FILE, else from this directory."},
 	}},
 	{"Backups (SQLite store in LANGSTROTH_RELAY_DATA_DIR; see `langstroth-relay help backup`)", []relaySetting{
@@ -52,7 +54,7 @@ var relaySettingGroups = []settingGroup{
 		{"LANGSTROTH_RELAY_TRUSTED_PROXIES", "unset", "Comma-separated CIDRs or IPs of reverse proxies whose forwarding header names the client. Unset: the TCP peer is the client and forwarding headers are ignored (behind a proxy every client then shares one rate-limit bucket)."},
 		{"LANGSTROTH_RELAY_CLIENT_IP_HEADER", "X-Forwarded-For", "Header read from a trusted proxy, walked right to left past trusted hops, or a single-address header such as X-Real-IP."},
 		{"FLY_APP_NAME", "unset", "Set by Fly.io. With it set and LANGSTROTH_RELAY_TRUSTED_PROXIES unset, the client address comes from Fly-Client-IP."},
-		{"LANGSTROTH_RELAY_ROUTES", "all", "all, or tunnel: serve only /v1/tunnel/*, /v1/health and /metrics (the Helm chart's tunnel pod). tunnel needs LANGSTROTH_RELAY_TUNNEL on."},
+		{"LANGSTROTH_RELAY_ROUTES", "all", "all; tunnel: serve only /v1/tunnel/*, /v1/health and /metrics (the Helm chart's tunnel pod; needs LANGSTROTH_RELAY_TUNNEL on); pairing: serve only the routes whose state lives in the process, /v1/pair*, /v1/mailboxes/* and /v1/link-codes/*, plus /v1/health and /metrics (the chart's pairing pod); sync: everything but those (the chart's relay-sync replicas when there are several)."},
 		{"LANGSTROTH_RELAY_CONTACTS", "on", "off/0/false/no: unregister /v1/contacts/* (404)."},
 		{"LANGSTROTH_RELAY_MAILBOXES", "on", "Approval mailboxes (/v1/mailboxes/*, `langstroth-relay help mailboxes`): on, off (every route answers 404) or token (puts also need a valid access token; needs an access gate). Any other value stops the relay."},
 		{"LANGSTROTH_RELAY_GITHUB_ROUTES", "off", "Deprecated, removed in v0.4. on: register the GitHub social routes (directory, account, friends) for older clients."},

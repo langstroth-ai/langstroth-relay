@@ -117,8 +117,12 @@ else `0.0.0.0:8443`), plus settings, storage, TLS, backups and upgrades.
 `langstroth-auth`), the non-interactive scripts in `deploy/agent/`, and the
 steps only a human can do.
 
-The relay is single-replica by design: pairing codes, approval mailboxes,
-short link codes, live-push fan-out and rate limits live in the process.
+One relay process holds pairing codes, approval mailboxes and short link
+codes in memory. With Postgres, several relay-sync replicas can serve
+everything else, waking each other's event streams over `LISTEN/NOTIFY`,
+while one pod serves those routes (the Helm chart's `sync.replicas`; see
+[docs/reference.md](docs/reference.md#persistence--scaling)). Rate limits
+are per process.
 
 ## Configuration
 

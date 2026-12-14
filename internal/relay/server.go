@@ -7,8 +7,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
-	"io"
 	"log/slog"
 	"net/http"
 	"os"
@@ -116,6 +114,9 @@ type Server struct {
 	metricsTokHash string                   // sha256 of metricsToken for constant-time compare
 
 	tunnel *tunnelHub // nil = tunnel off
+
+	streamMu   sync.Mutex
+	streamDevs map[string]int // workspace+"\x00"+device → open event streams naming it (events.go)
 
 	wsScope string // LANGSTROTH_RELAY_WORKSPACE_SCOPE: off | claims | strict (scope.go)
 
@@ -297,6 +298,11 @@ func New(o Options) *Server {
 				os.Stderr.WriteString("LANGSTROTH_RELAY_MEMBERSHIP_PUBKEY set but unparseable; ignoring\n")
 			}
 		}
+	}
+	// A revocation through another relay process's admin API (announced over
+	// the store's event fan-out) drops this process's cached admissions too.
+	if ns, ok := s.store.(notifyStore); ok {
+		ns.notifier().setOnInvalidate(s.invalidateLocalEntitlementCache)
 	}
 	return s
 }
@@ -721,105 +727,6 @@ func (s *Server) listEnvelopes(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set(headerEnvelopesMore, "true")
 	}
 	writeJSON(w, http.StatusOK, rows)
-}
-
-// sseKeepAlive is the idle heartbeat interval. A comment line every ~25s keeps
-// proxies and load balancers from culling an otherwise-silent stream.
-const sseKeepAlive = 25 * time.Second
-
-// streamEvents is the Server-Sent Events push endpoint that replaces the 3s
-// poll (ROADMAP step 1). It is a content-blind *nudge* channel: on every new
-// envelope appended to this workspace it emits `data: {"seq":N}` so the client
-// wakes and pulls (over the existing GET /envelopes cursor). It never streams
-// envelope bodies — the relay stays content-blind.
-//
-// Read-authorized exactly like the other workspace reads (enforceRead), so
-// under a token-gated policy an unauthenticated connect is 401 and under the
-// open policy it stays open.
-func (s *Server) streamEvents(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
-	if !s.enforceRead(w, r, id) {
-		return
-	}
-	// Cap concurrent streams so an attacker can't exhaust goroutines/FDs by
-	// opening SSE connections without bound. The slot is held for the stream's
-	// lifetime and released on return (client disconnect / context cancel).
-	release, ok := s.sseLimiter.acquire()
-	if !ok {
-		http.Error(w, "too many concurrent streams", http.StatusServiceUnavailable)
-		return
-	}
-	defer release()
-	// And per client (the token subject when there is one, else the
-	// client address), so one client can't hold every slot.
-	releaseClient, ok := s.sseClient.acquire(writerTag(r.Context(), clientKey(r)))
-	if !ok {
-		refuse(w, http.StatusTooManyRequests, refSSEStreams, "too many concurrent streams from this client", retrySSE)
-		return
-	}
-	defer releaseClient()
-
-	// CRITICAL: the global http.Server.WriteTimeout (30s) would sever this
-	// long-lived stream mid-flight. Clear the per-connection write (and read)
-	// deadline so only the client disconnect / request context ends it. This
-	// touches ONLY this connection — the server-wide timeouts that protect the
-	// poll/JSON routes are unchanged. (SetWriteDeadline is unsupported on some
-	// ResponseWriters, e.g. httptest.ResponseRecorder; ignore that error.)
-	rc := http.NewResponseController(w)
-	_ = rc.SetWriteDeadline(time.Time{})
-	_ = rc.SetReadDeadline(time.Time{})
-
-	h := w.Header()
-	h.Set("Content-Type", "text/event-stream")
-	h.Set("Cache-Control", "no-cache")
-	h.Set("Connection", "keep-alive")
-	h.Set("X-Accel-Buffering", "no") // ask nginx et al. not to buffer the stream
-	w.WriteHeader(http.StatusOK)
-
-	// Announce liveness immediately so the client knows the stream is open.
-	if _, err := io.WriteString(w, ": connected\n\n"); err != nil {
-		return
-	}
-	_ = rc.Flush()
-
-	// Subscribe before reading the head seq, so an append racing this setup is
-	// either counted in latestSeq or delivered on the channel (never lost).
-	var ch <-chan uint64
-	if ns, ok := s.store.(notifyStore); ok {
-		var unsubscribe func()
-		ch, unsubscribe = ns.subscribeWorkspace(id)
-		defer unsubscribe()
-		if seq, err := ns.latestSeq(r.Context(), id); err == nil {
-			if _, err := fmt.Fprintf(w, "data: {\"seq\":%d}\n\n", seq); err != nil {
-				return
-			}
-			_ = rc.Flush()
-		}
-	}
-
-	keepAlive := time.NewTicker(sseKeepAlive)
-	defer keepAlive.Stop()
-	ctx := r.Context()
-	for {
-		select {
-		case <-ctx.Done(): // client disconnected — close cleanly
-			return
-		case seq := <-ch: // new append (ch is nil if the store can't notify → only keep-alives)
-			if _, err := fmt.Fprintf(w, "data: {\"seq\":%d}\n\n", seq); err != nil {
-				return
-			}
-			if err := rc.Flush(); err != nil {
-				return
-			}
-		case <-keepAlive.C:
-			if _, err := io.WriteString(w, ": keep-alive\n\n"); err != nil {
-				return
-			}
-			if err := rc.Flush(); err != nil {
-				return
-			}
-		}
-	}
 }
 
 type deviceBlobReq struct {

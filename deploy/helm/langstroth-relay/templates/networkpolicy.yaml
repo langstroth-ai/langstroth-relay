@@ -13,7 +13,7 @@ spec:
     matchExpressions:
       - key: app.kubernetes.io/component
         operator: In
-        values: [relay, sync, tunnel]
+        values: [relay, sync, tunnel, pairing]
   policyTypes:
     - Ingress
     {{- if .Values.networkPolicy.restrictEgress }}

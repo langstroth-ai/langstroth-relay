@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -301,8 +302,10 @@ func TestAuthChartNetworkPolicy(t *testing.T) {
 	}
 }
 
-// relay-sync and langstroth-auth keep per-process state: more than one replica,
-// an HPA, a PDB on one replica or a rolling update must not render.
+// langstroth-auth keeps per-process state, and relay-sync does without a
+// database or without an ingress to send pairing to relay-pairing: more than
+// one replica, an HPA, a PDB on one replica or a rolling update must not
+// render there.
 func TestChartsRefuseUnsupportedHA(t *testing.T) {
 	if _, err := exec.LookPath("helm"); err != nil {
 		t.Skip("helm not installed")
@@ -314,6 +317,11 @@ func TestChartsRefuseUnsupportedHA(t *testing.T) {
 		}
 		if err := exec.Command("helm", args...).Run(); err == nil {
 			t.Errorf("relay rendered with %v", sets)
+		}
+	}
+	for _, sets := range [][]string{{"sync.replicas=2"}, {"sync.replicas=2", "persistence.enabled=true"}, {"sync.replicas=0"}} {
+		if msg := renderChartErr(t, setArgs(sets)...); msg == "" {
+			t.Errorf("relay without a database rendered with %v", sets)
 		}
 	}
 	out := renderChart(t, "--set", "externalDatabase.url=postgres://u:p@db/r")
@@ -568,5 +576,64 @@ func TestChartSQLitePersistenceSizing(t *testing.T) {
 	out = renderChart(t, "--set", "persistence.enabled=true", "--set", "persistence.size=4Gi", "--set-string", "config.env.LANGSTROTH_RELAY_BACKUP_KEEP=24")
 	if n := strings.Count(out, "LANGSTROTH_RELAY_BACKUP_KEEP:"); n != 1 || !strings.Contains(out, `LANGSTROTH_RELAY_BACKUP_KEEP: "24"`) {
 		t.Errorf("config.env BACKUP_KEEP: %d keys rendered", n)
+	}
+}
+
+func setArgs(sets []string) []string {
+	var out []string
+	for _, s := range sets {
+		out = append(out, "--set", s)
+	}
+	return out
+}
+
+// Several relay-sync replicas on Postgres: a rolling update, the sync route
+// role, one relay-pairing pod (Recreate) that ingress and HTTPRoute send the
+// pairing, mailbox and link-code paths to, and the fan-out left on.
+func TestChartSeveralSyncReplicasOnPostgres(t *testing.T) {
+	base := []string{"externalDatabase.url=postgres://u:p@db/r", "sync.replicas=3", "ingress.enabled=true",
+		"ingress.tls.secretName=relay-tls", "clientIP.trustedProxies[0]=10.0.0.5/32", "metrics.token.existingSecret=mt", "httpRoute.enabled=true", "sync.pdb.enabled=true"}
+	out := renderChart(t, setArgs(base)...)
+	sync := docOfKind(out, "Deployment", "-sync")
+	if !strings.Contains(sync, "replicas: 3") || !strings.Contains(sync, "type: RollingUpdate") ||
+		!regexp.MustCompile(`name: LANGSTROTH_RELAY_ROUTES\s+value: sync`).MatchString(sync) {
+		t.Fatalf("relay-sync:\n%s", sync)
+	}
+	pairing := docOfKind(out, "Deployment", "-pairing")
+	if !strings.Contains(pairing, "replicas: 1") || !strings.Contains(pairing, "type: Recreate") ||
+		!regexp.MustCompile(`name: LANGSTROTH_RELAY_ROUTES\s+value: pairing`).MatchString(pairing) {
+		t.Fatalf("relay-pairing:\n%s", pairing)
+	}
+	if docOfKind(out, "Service", "-pairing") == "" || !strings.Contains(docOfKind(out, "PodDisruptionBudget", "-sync"), "maxUnavailable: 1") {
+		t.Fatal("relay-pairing Service or the relay-sync PDB missing")
+	}
+	for _, kind := range []string{"Ingress", "HTTPRoute"} {
+		d := docOfKind(out, kind, "")
+		for _, p := range []string{"/v1/pair", "/v1/mailboxes", "/v1/link-codes"} {
+			if !regexp.MustCompile(regexp.QuoteMeta(p) + `[\s\S]{0,160}t-langstroth-relay-pairing`).MatchString(d) {
+				t.Errorf("%s does not send %s to relay-pairing:\n%s", kind, p, d)
+			}
+		}
+	}
+	if !strings.Contains(docOfKind(out, "NetworkPolicy", ""), "pairing") {
+		t.Error("the NetworkPolicy must cover relay-pairing")
+	}
+	// Refused: no ingress or HTTPRoute (nothing would reach relay-pairing),
+	// the fan-out turned off, autoscaling.
+	for _, drop := range [][]string{{"ingress.enabled=true", "httpRoute.enabled=true"}} {
+		var sets []string
+		for _, s := range base {
+			if !slices.Contains(drop, s) {
+				sets = append(sets, s)
+			}
+		}
+		if renderChartErr(t, setArgs(sets)...) == "" {
+			t.Errorf("rendered without %v", drop)
+		}
+	}
+	for _, extra := range []string{"config.env.LANGSTROTH_RELAY_NOTIFY=inprocess", "sync.autoscaling.enabled=true"} {
+		if renderChartErr(t, setArgs(append(append([]string{}, base...), extra))...) == "" {
+			t.Errorf("rendered with %s", extra)
+		}
 	}
 }

@@ -7,6 +7,9 @@
 {{- if ne .Values.tunnel.mode "off" -}}
 {{- $components = append $components (list (printf "%s-tunnel" $fullname) "tunnel") -}}
 {{- end -}}
+{{- if include "langstroth-relay.multiSync" . -}}
+{{- $components = append $components (list (printf "%s-pairing" $fullname) "pairing") -}}
+{{- end -}}
 {{- end -}}
 {{- range $i, $c := $components }}
 {{- if $i }}

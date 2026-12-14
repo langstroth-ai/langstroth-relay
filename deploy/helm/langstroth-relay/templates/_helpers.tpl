@@ -97,7 +97,7 @@ empty. The shape is what the langstroth-postgres library expects.
 
 {{/* The context dict for the langstroth-postgres library (call with the root). */}}
 {{- define "langstroth-relay.dbCtx" -}}
-{{- $sel := dict "matchLabels" (dict "app.kubernetes.io/name" (include "langstroth-relay.name" .) "app.kubernetes.io/instance" .Release.Name) "matchExpressions" (list (dict "key" "app.kubernetes.io/component" "operator" "In" "values" (list "relay" "sync" "tunnel"))) -}}
+{{- $sel := dict "matchLabels" (dict "app.kubernetes.io/name" (include "langstroth-relay.name" .) "app.kubernetes.io/instance" .Release.Name) "matchExpressions" (list (dict "key" "app.kubernetes.io/component" "operator" "In" "values" (list "relay" "sync" "tunnel" "pairing"))) -}}
 {{- toYaml (dict
   "db" (include "langstroth-relay.database" . | fromYaml)
   "fullname" (include "langstroth-relay.fullname" .)
@@ -110,6 +110,11 @@ empty. The shape is what the langstroth-postgres library expects.
   "networkPolicy" .Values.networkPolicy.enabled
   "restrictEgress" .Values.networkPolicy.restrictEgress
   "dns" .Values.networkPolicy.dns) -}}
+{{- end -}}
+
+{{/* true when relay-sync runs several replicas (and relay-pairing exists) */}}
+{{- define "langstroth-relay.multiSync" -}}
+{{- if and (eq (include "langstroth-relay.topology" .) "split") (gt (int .Values.sync.replicas) 1) -}}true{{- end -}}
 {{- end -}}
 
 {{/* true when the relay gets a DATABASE_URL */}}
@@ -158,8 +163,25 @@ empty. The shape is what the langstroth-postgres library expects.
 {{- fail (printf "config.env.%s: FCM settings reach every pod through config.env; use tunnel.fcm.* (the key from tunnel.fcm.existingSecret)" $k) -}}
 {{- end -}}
 {{- end -}}
-{{- if or (gt (int .Values.sync.replicas) 1) .Values.sync.autoscaling.enabled -}}
-{{- fail "relay-sync runs exactly one replica in 2.0: short pairing codes, SSE fan-out and rate limits live in one process, so a second replica breaks pairing (README, Scaling). Set sync.replicas=1 and sync.autoscaling.enabled=false" -}}
+{{- if lt (int .Values.sync.replicas) 1 -}}
+{{- fail "sync.replicas must be at least 1" -}}
+{{- end -}}
+{{- if gt (int .Values.sync.replicas) 1 -}}
+{{- if not (include "langstroth-relay.hasDatabase" .) -}}
+{{- fail "sync.replicas above 1 needs Postgres (database.mode external, cnpg or bundled): the SQLite and in-memory stores belong to one pod, so a second replica would be a second, separate relay. Keep sync.replicas=1 (README, Scaling)" -}}
+{{- end -}}
+{{- if eq (include "langstroth-relay.topology" .) "single" -}}
+{{- fail "sync.replicas above 1 needs topology=split (or auto with a database): topology=single is one pod" -}}
+{{- end -}}
+{{- if not (or .Values.ingress.enabled .Values.httpRoute.enabled) -}}
+{{- fail "sync.replicas above 1 needs ingress or httpRoute: they send /v1/pair, /v1/mailboxes and /v1/link-codes to the one relay-pairing pod, whose state lives in its process; the sync replicas answer those with 404 (README, Scaling)" -}}
+{{- end -}}
+{{- end -}}
+{{- if .Values.sync.autoscaling.enabled -}}
+{{- fail "sync.autoscaling is not supported: set a fixed sync.replicas (README, Scaling)" -}}
+{{- end -}}
+{{- if and (eq (include "langstroth-relay.topology" .) "split") (gt (int .Values.sync.replicas) 1) (ne (default "postgres" .Values.config.env.LANGSTROTH_RELAY_NOTIFY | toString | trim | lower) "postgres") -}}
+{{- fail "config.env.LANGSTROTH_RELAY_NOTIFY must stay postgres with several sync replicas: otherwise a client's event stream only hears writes that landed on its own replica" -}}
 {{- end -}}
 {{- /* A LoadBalancer or NodePort Service publishes the relay like an Ingress does. */ -}}
 {{- $public := or .Values.ingress.enabled .Values.httpRoute.enabled (ne (toString .Values.service.type) "ClusterIP") -}}
@@ -175,8 +197,8 @@ empty. The shape is what the langstroth-postgres library expects.
 {{- if and .Values.tenancy.existingSecret (not .Values.metrics.token.existingSecret) (not .Values.config.existingSecret) -}}
 {{- fail "tenancy needs a metrics token: without LANGSTROTH_RELAY_METRICS_TOKEN /metrics is open and lists every tenant and its usage (the relay refuses to start). Set metrics.token.existingSecret" -}}
 {{- end -}}
-{{- if .Values.sync.pdb.enabled -}}
-{{- fail "sync.pdb: a PodDisruptionBudget on a single relay-sync replica only blocks node drains; relay-sync HA is unsupported in 2.0" -}}
+{{- if and .Values.sync.pdb.enabled (lt (int .Values.sync.replicas) 2) -}}
+{{- fail "sync.pdb: a PodDisruptionBudget on a single relay-sync replica only blocks node drains; set sync.replicas to 2 or more first" -}}
 {{- end -}}
 {{- if and .Values.persistence.enabled (eq (include "langstroth-relay.topology" .) "split") -}}
 {{- fail "persistence (the SQLite data directory) only works with topology=single" -}}
@@ -237,9 +259,19 @@ spec:
           value: {{ .tunnelMode | quote }}
         {{- if eq .component "tunnel" }}
         # Only /v1/tunnel/*, /v1/health and /metrics here: pairing and the
-        # rest belong to relay-sync's single store.
+        # rest belong to relay-sync (or relay-pairing).
         - name: LANGSTROTH_RELAY_ROUTES
           value: tunnel
+        {{- else if eq .component "pairing" }}
+        # Only the routes whose state lives in the process (pairing codes,
+        # mailboxes, link codes), plus /v1/health and /metrics.
+        - name: LANGSTROTH_RELAY_ROUTES
+          value: pairing
+        {{- else if and (eq .component "sync") (gt (int $v.sync.replicas) 1) }}
+        # Every route but the tunnel's and relay-pairing's: those 404 here
+        # rather than live in several disconnected copies.
+        - name: LANGSTROTH_RELAY_ROUTES
+          value: sync
         {{- end }}
         {{- if and (ne .tunnelMode "off") (eq $v.tunnel.mode "allowlist") }}
         - name: LANGSTROTH_RELAY_TUNNEL_HOSTS

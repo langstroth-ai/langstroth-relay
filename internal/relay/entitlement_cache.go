@@ -18,7 +18,9 @@ import (
 //
 // Revocation: revoking a token or disabling its user takes effect on this
 // relay at once when done through the admin API of the same process (the
-// server drops the whole cache), and on every other replica within TTL, when
+// server drops the whole cache). Replicas sharing a Postgres store with the
+// event fan-out on (notify_postgres.go) drop theirs as soon as the
+// notification arrives; failing that, every other replica within TTL, when
 // that replica's cached entry expires and the next lookup misses. A token's
 // LastUsed time is refreshed at most once per TTL for the same reason.
 //
@@ -185,8 +187,16 @@ type cacheInvalidator interface {
 }
 
 // invalidateEntitlementCache drops the access verifier's cached admissions,
-// if it keeps any.
+// if it keeps any, here and (with the Postgres event fan-out) on every other
+// relay process sharing the database.
 func (s *Server) invalidateEntitlementCache() {
+	s.invalidateLocalEntitlementCache()
+	if ns, ok := s.store.(notifyStore); ok {
+		ns.notifier().publishInvalidate()
+	}
+}
+
+func (s *Server) invalidateLocalEntitlementCache() {
 	if ci, ok := s.entitlement.(cacheInvalidator); ok {
 		ci.InvalidateCache()
 	}
